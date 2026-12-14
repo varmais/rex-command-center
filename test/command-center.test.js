@@ -168,6 +168,7 @@ test("issues asks for every tab repo in one GraphQL call, and skips a repo with 
     groups.map((g) => [g.repo, g.total, g.issues.length]),
     [["Acme/api-server", 104, 3]],
   );
+  assert.equal(groups[0].asked, "acme/api-server", "the tab's name of the repo, which GitHub writes in another case");
   assert.deepEqual(groups[0].labels, [
     { name: "bug", color: "d73a4a" },
     { name: "ui", color: "1d76db" },
@@ -1171,8 +1172,10 @@ test("the PR view's header and hint are the list's as before", () => {
   assert.deepEqual(Object.keys(cc.prView.keys).sort(), ["M", "a", "f", "i", "m"]);
 });
 
-// The issues view, in a pane state of its own.
-function issuePane(over = {}) {
+// The issues view, in a pane state of its own. Its `issueGroups` are what
+// GitHub has for the tab's repos: they come into the cache on loaded().
+const githubHas = new WeakMap();
+function issuePane({ issueGroups = [], ...over } = {}) {
   const s = {
     view: cc.issueView,
     cfg: cc.makeConfig({}),
@@ -1187,8 +1190,7 @@ function issuePane(over = {}) {
     hidden: 0,
     scope: "all",
     tabRepos: ["me/api", "acme/api"],
-    issueRepos: ["me/api", "acme/api"],
-    issueGroups: [],
+    issueCache: {},
     confirm: null,
     flash: "",
     help: false,
@@ -1196,10 +1198,17 @@ function issuePane(over = {}) {
     input: 0,
     ...over,
   };
+  githubHas.set(s, issueGroups);
   return s;
+}
+// Put `groups` in the cache of `s` as the issues of its tab repos, fetched
+// at `fetchedAt`: each repo gets its group, or none when it has none.
+function cacheIssues(s, groups, fetchedAt = 0) {
+  for (const repo of s.tabRepos) s.issueCache[repo] = { group: groups.find((g) => g.repo.toLowerCase() === repo) || null, fetchedAt };
 }
 const loaded = (s, status = {}) => {
   s.loads.issues = { loaded: true, loading: false, error: "", fetchedAt: 0, again: false, ...status };
+  cacheIssues(s, githubHas.get(s));
   cc.relayout(s);
   return s;
 };
@@ -1209,7 +1218,7 @@ test("the issues view's header counts the issues, says how many more there are, 
   assert.deepEqual(cc.issueView.header(s), { title: "Issues", count: "", note: "me/api +1" });
   loaded(s);
   assert.deepEqual(cc.issueView.header(s), { title: "Issues", count: " 3 +101 more", note: "acme/api" });
-  s.issueGroups[0].total = 3;
+  s.issueCache["acme/api"].group.total = 3;
   assert.equal(cc.issueView.header(s).count, " 3");
   assert.match(cc.header(60, s), /^ Issues 3 · acme\/api +$/);
 });
@@ -1267,7 +1276,6 @@ const searchPane = () =>
   loaded(
     issuePane({
       tabRepos: ["acme/api"],
-      issueRepos: ["acme/api"],
       issueGroups: [group("acme/api", [issue(512, { title: "Login fails" }), issue(509, { title: "Docs" }), issue(507, { title: "Slow login" })])],
     }),
   );
@@ -1344,14 +1352,11 @@ test("each tab's repos keep their own search, and coming back restores it", () =
   const s = searchPane();
   type(s, "/login\r");
   s.tabRepos = ["acme/web"];
-  s.issueRepos = ["acme/web"];
-  s.issueGroups = [group("acme/web", [issue(4, { title: "Web" })])];
+  cacheIssues(s, [group("acme/web", [issue(4, { title: "Web" })])]);
   cc.relayout(s);
   assert.deepEqual(numbers(s.items), [4]);
   assert.doesNotMatch(cc.header(60, s), /"/);
   s.tabRepos = ["acme/api"];
-  s.issueRepos = ["acme/api"];
-  s.issueGroups = searchPane().issueGroups;
   cc.relayout(s);
   assert.deepEqual(numbers(s.items), [512, 507]);
   assert.match(cc.header(60, s), /"login"/);
@@ -1362,7 +1367,6 @@ const labelPane = () =>
   loaded(
     issuePane({
       tabRepos: ["acme/api"],
-      issueRepos: ["acme/api"],
       issueGroups: [
         group("acme/api", [issue(512, { title: "Login fails", labels: labelled("bug", "ui") }), issue(509, { labels: labelled("docs") }), issue(507, { labels: labelled("bug") })], {
           labels: labelled("bug", "docs", "ui"),
@@ -1426,12 +1430,12 @@ test("when no issue has the labels, the list says so and that l changes them", (
 
 test("the picker scrolls to its selection, and says when the repo has no labels", () => {
   const names = Array.from({ length: 12 }, (_, i) => `label-${String(i).padStart(2, "0")}`);
-  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)], { labels: labelled(...names) })] }));
+  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)], { labels: labelled(...names) })] }));
   press(s, "l", "end");
   assert.deepEqual(cc.body(40, 4, s), [" LABELS", "  [ ] label-09  0", "  [ ] label-10  0", "  [ ] label-11  0"]);
   press(s, "home");
   assert.deepEqual(cc.body(40, 4, s), [" LABELS", "  [ ] label-00  0", "  [ ] label-01  0", "  [ ] label-02  0"]);
-  const bare = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)])] }));
+  const bare = loaded(issuePane({ tabRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)])] }));
   press(bare, "l");
   assert.deepEqual(cc.body(40, 4, bare), [" LABELS", "  No labels in this repo"]);
   press(bare, "\r");
@@ -1450,7 +1454,7 @@ test("each tab's repos keep their own labels, and a label the repo does not have
   s.issueFilters[JSON.stringify(["acme/api-server"])].labels = ["bug", "gone"];
   await cc.issueView.load(s);
   cc.relayout(s);
-  assert.match(cc.header(70, s), / · acme\/api-server · bug +$/);
+  assert.match(cc.header(70, s), / · acme\/api-server · bug +updated /);
   assert.deepEqual(numbers(s.items), [512, 498, 488]);
 });
 
@@ -1458,7 +1462,7 @@ test("i switches to the issues of the tab's repo and back, loads the view it sho
   const dir = tempDir(t);
   cc.useSettings(cc.settingsOf({ HOME: dir, COMMAND_CENTER_DEMO: "1" }));
   t.after(() => cc.useSettings(cc.settingsOf({})));
-  const s = issuePane({ view: cc.prView, tabRepos: null, issueRepos: null });
+  const s = issuePane({ view: cc.prView, tabRepos: null });
   t.after(() => [s.refreshTimer, s.flashTimer].forEach(clearTimeout));
   const quit = () => assert.fail("quit");
   await cc.onKey("i", quit, s);
@@ -1485,12 +1489,216 @@ test("on a tab switch the issues view looks up the new tab's repos and shows the
   cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
   t.after(() => cc.useSettings(cc.settingsOf({})));
   // A tab with no repo, then demo's tab with its made-up repo.
-  const s = loaded(issuePane({ tabRepos: [], issueRepos: [] }));
+  const s = loaded(issuePane({ tabRepos: [] }));
   t.after(() => clearTimeout(s.refreshTimer));
   assert.deepEqual(cc.body(60, 10, s), ["  No repo in this tab · i back to PRs"]);
   await cc.issueView.tab(s, "w2");
   assert.deepEqual(s.tabRepos, ["acme/api-server"]);
   assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+// The issues cache. Demo settings give a GitHub port that counts the
+// repos each issues call asks for, and a Rex port whose tab repos are
+// `tabs[tab]` of the tab you are in, so a test can walk through tabs.
+function cachePane(t, { github = cc.githubDemo(), tabs = { w1: ["acme/api-server"] }, ...over } = {}) {
+  cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const asked = [];
+  const rex = { ...cc.noRex(), tab: "w1" };
+  Object.defineProperty(rex, "tabRepos", { get: () => tabs[rex.tab] });
+  cc.usePorts({ github: { ...github, issues: (repos) => (asked.push(repos), github.issues(repos)) }, rex });
+  const clock = { now: 1_000_000 };
+  const s = issuePane({ tabRepos: null, now: () => clock.now, ...over });
+  t.after(() => [s.refreshTimer, s.flashTimer, s.expiryTimer].forEach(clearTimeout));
+  // You go to tab `tab`, and the list hears it.
+  const go = (tab, repos) => {
+    if (repos) tabs[tab] = repos;
+    rex.tab = tab;
+    return cc.onTab(tab, s);
+  };
+  return { s, asked, clock, go };
+}
+
+test("a tab whose issues loaded less than refresh_seconds ago shows them with no GitHub call, and older ones load again", async (t) => {
+  const { s, asked, clock, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], w2: ["acme/web"] } });
+  await cc.issueView.show(s);
+  await go("w2");
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/web"]]);
+  clock.now += (s.cfg.refresh_seconds - 1) * 1000;
+  await go("w1");
+  assert.equal(asked.length, 2, "fresh: no call");
+  assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+  clock.now += 2000;
+  await go("w2");
+  assert.deepEqual(asked.at(-1), ["acme/web"], "stale: loads again");
+  assert.equal(asked.length, 3);
+});
+
+// A GitHub port whose issues calls wait until the test answers them, in any
+// order: `answer(i, groups)` ends call i (0 first), `fail(i, message)` fails it.
+function heldGithub() {
+  const held = [];
+  const github = {
+    ...cc.githubDemo(),
+    issues: (repos) => new Promise((resolve, reject) => held.push({ repos, resolve, reject })),
+  };
+  const settle = () => new Promise((r) => setImmediate(r));
+  // Call i, once the list has made it.
+  const call = async (i) => {
+    while (!held[i]) await settle();
+    return held[i];
+  };
+  return {
+    github,
+    held,
+    answer: async (i, groups) => ((await call(i)).resolve(groups), settle()),
+    fail: async (i, message) => ((await call(i)).reject(new Error(message)), settle()),
+  };
+}
+const answered = (repos, ...numbersOf) => repos.map((repo, i) => ({ ...group(repo, numbersOf[i].map((n) => issue(n))), asked: repo }));
+
+test("older issues show at once while they load again, and the header says when the issues it shows were fetched", async (t) => {
+  const gh = heldGithub();
+  const { s, clock, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const at = (h, m) => new Date(2026, 11, 14, h, m).getTime();
+  clock.now = at(9, 0);
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  clock.now = at(9, 1);
+  const moved = go("w2");
+  await gh.answer(1, answered(["acme/web"], [7]));
+  await moved;
+  assert.match(cc.header(60, s), /updated 09:01$/);
+  await go("w1");
+  assert.equal(gh.held.length, 2, "fresh: no call");
+  assert.match(cc.header(60, s), /updated 09:00$/, "when the tab's issues were fetched");
+  clock.now = at(9, 3);
+  const back = go("w2");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(gh.held.length, 3, "stale: loads again");
+  assert.deepEqual(numbers(s.items), [7], "the cached issues show while it loads");
+  assert.match(cc.header(60, s), /refreshing…$/);
+  await gh.answer(2, answered(["acme/web"], [8, 7]));
+  await back;
+  assert.deepEqual(numbers(s.items), [8, 7]);
+  assert.match(cc.header(60, s), /updated 09:03$/);
+});
+
+test("r loads the issues however fresh they are, and when it fails the cached issues stay under the error", async (t) => {
+  const gh = heldGithub();
+  const { s } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"] } });
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  const again = cc.onKey("r", () => assert.fail("quit"), s);
+  await gh.fail(1, "error connecting to api.github.com");
+  await again;
+  assert.equal(gh.held.length, 2);
+  assert.deepEqual(numbers(s.items), [2, 1]);
+  assert.match(cc.header(60, s), /⚠ error connecting/);
+});
+
+test("a fast walk through tabs ends on the last tab's issues, and the load of an earlier tab never shows", async (t) => {
+  const gh = heldGithub();
+  const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"], w3: ["acme/docs"] } });
+  const settle = () => new Promise((r) => setImmediate(r));
+  const walk = [cc.issueView.show(s)];
+  await settle();
+  walk.push(go("w2"));
+  await settle();
+  walk.push(go("w3"));
+  await settle();
+  await gh.answer(0, answered(["acme/api"], [1]));
+  assert.deepEqual(numbers(s.items), [], "not another tab's issues");
+  assert.deepEqual(cc.body(60, 10, s), ["  Loading issues…"]);
+  await gh.answer(1, answered(["acme/docs"], [3]));
+  await Promise.all(walk);
+  assert.deepEqual(gh.held.map((h) => h.repos), [["acme/api"], ["acme/docs"]], "the tab it passed is not loaded");
+  assert.deepEqual(numbers(s.items), [3]);
+  assert.match(cc.header(60, s), /^ Issues 1 · acme\/docs /);
+});
+
+test("after a tab switch, in the PR view and then i or in the issues view, no issues of the last tab show while the list looks up the repos of this one", async (t) => {
+  let lookedUp;
+  const lookup = new Promise((r) => (lookedUp = r));
+  const { s, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], w2: lookup } });
+  await cc.issueView.show(s);
+  await cc.onKey("i", () => assert.fail("quit"), s);
+  assert.equal(s.view, cc.prView);
+  await go("w2");
+  const shown = cc.onKey("i", () => assert.fail("quit"), s);
+  assert.deepEqual(numbers(s.items), []);
+  assert.deepEqual(cc.body(60, 10, s), ["  Finding the repo of this tab…"]);
+  assert.doesNotMatch(cc.header(60, s), /acme\/api-server/);
+  lookedUp(["acme/web"]);
+  await shown;
+  assert.equal(cc.issueView.header(s).note, "acme/web");
+  assert.ok(s.items.length);
+  // The same in the issues view: the next tab's lookup runs.
+  let lookedUpNext;
+  const next = new Promise((r) => (lookedUpNext = r));
+  const moved = go("w3", next);
+  assert.deepEqual(numbers(s.items), []);
+  assert.deepEqual(cc.body(60, 10, s), ["  Finding the repo of this tab…"]);
+  lookedUpNext(["acme/api-server"]);
+  await moved;
+  assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+test("i back to the PRs searches again only when they are older than refresh_seconds, and the timer loads them when they get old", async (t) => {
+  const demo = cc.githubDemo();
+  const searches = [];
+  const { s, clock } = cachePane(t, { view: cc.prView, github: { ...demo, search: (cfg) => (searches.push(cfg), demo.search(cfg)) } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const quit = () => assert.fail("quit");
+  await cc.prView.show(s);
+  assert.equal(searches.length, 1);
+  await cc.onKey("i", quit, s);
+  clock.now += 60 * 1000;
+  await cc.onKey("i", quit, s);
+  assert.equal(s.view, cc.prView);
+  assert.equal(searches.length, 1, "fresh: no search");
+  assert.ok(s.items.length, "the PRs show");
+  clock.now += (s.cfg.refresh_seconds - 60) * 1000;
+  t.mock.timers.tick((s.cfg.refresh_seconds - 60) * 1000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(searches.length, 2, "the timer loads them when they get old");
+  clearTimeout(s.refreshTimer);
+  clock.now += (s.cfg.refresh_seconds + 1) * 1000;
+  await cc.onKey("i", quit, s);
+  await cc.onKey("i", quit, s);
+  assert.equal(searches.length, 3, "stale: searches again");
+});
+
+test("a tab with no repo asks GitHub nothing and has no updated time", async (t) => {
+  const { s, asked } = cachePane(t, { tabs: { w1: [] } });
+  await cc.issueView.show(s);
+  assert.deepEqual(asked, []);
+  assert.match(cc.header(60, s), /^ Issues 0 +$/);
+});
+
+test("the timer loads the issues on screen when they get old, also after a load of another tab ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gh = heldGithub();
+  const { s, clock, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const period = s.cfg.refresh_seconds * 1000;
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [1]));
+  await shown;
+  clock.now += period - 30000;
+  const away = go("w2");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(gh.held.length, 2, "w2 loads");
+  await go("w1");
+  assert.deepEqual(numbers(s.items), [1]);
+  await gh.answer(1, answered(["acme/web"], [7]));
+  await away;
+  assert.equal(gh.held.length, 2);
+  clock.now += 30000;
+  t.mock.timers.tick(30000);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(gh.held.map((h) => h.repos), [["acme/api"], ["acme/web"], ["acme/api"]]);
 });
 
 test("the refresh timer loads only the view on screen", async (t) => {
@@ -1675,7 +1883,7 @@ test("labels show in their colours in rows, the detail line and the picker, whic
   cc.useSettings(cc.settingsOf({ HOME: "/home/ann" }, [], { tty: true }));
   t.after(() => cc.useSettings(cc.settingsOf({})));
   const labels = [{ name: "bug", color: "d73a4a" }, { name: "ui", color: "" }, { name: "good first issue", color: "7057ff" }];
-  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(512, { title: "Login fails on Safari", labels }), issue(98)], { labels })] }));
+  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(512, { title: "Login fails on Safari", labels }), issue(98)], { labels })] }));
   // The row: each label in its colour, the cut one too, and the separators dim.
   const rows = cc.issueView.rows(s.lines, s, 45);
   assert.equal(unstyled(rows[1]), "  #512 Login fails on Safari   bug, ui, good…");

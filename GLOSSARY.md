@@ -49,3 +49,7 @@ _Avoid_: issue list (for the view)
 **Issue filter**:
 The `/` search and the labels of `l` that narrow the issues view to the issues that match both. Each set of tab repositories has its own, kept while the list runs and not saved.
 _Avoid_: query (that is the PR search of the config)
+
+**Issues cache**:
+The issues of each repository that the issues view loaded, with when they loaded, kept while the list runs. A tab shows its repositories' issues from it at once, and loads them again only when one is missing or older than `refresh_seconds`.
+_Avoid_: issue store (the store is what the list saves between runs)
