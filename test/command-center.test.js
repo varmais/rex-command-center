@@ -1619,6 +1619,56 @@ test("a fast walk through tabs ends on the last tab's issues, and the load of an
   assert.match(cc.header(60, s), /^ Issues 1 · acme\/docs /);
 });
 
+// Tab repos that the Rex port finds only when the test says: `tabs[tab]` is a
+// lookup that waits, and `find(tab, repos)` ends it.
+function heldLookups(tabNames) {
+  const tabs = {};
+  const ends = {};
+  for (const tab of tabNames) tabs[tab] = new Promise((r) => (ends[tab] = r));
+  const find = (tab, repos) => (ends[tab](repos), new Promise((r) => setImmediate(r)));
+  return { tabs, find };
+}
+
+test("a fast walk whose lookups end late, back to a tab loaded less than refresh_seconds ago, asks GitHub nothing", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const walk = [go("w2"), go("w3")];
+  await lookups.find("w2", ["acme/web"]);
+  await lookups.find("w3", ["acme/api-server"]);
+  await Promise.all(walk);
+  assert.deepEqual(asked, [["acme/api-server"]], "fresh: no call");
+  assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+test("a fast walk whose lookups end late, to a tab not in the cache, loads only that tab's repos", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const walk = [go("w2"), go("w3")];
+  await lookups.find("w2", ["acme/web"]);
+  await lookups.find("w3", ["acme/docs"]);
+  await Promise.all(walk);
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/docs"]]);
+  assert.equal(cc.issueView.header(s).note, "acme/docs");
+});
+
+test("the refresh timer, firing while the list looks up the repos of the tab you went to, loads nothing of the last tab", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const lookups = heldLookups(["w2"]);
+  const { s, asked, clock, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  const period = s.cfg.refresh_seconds * 1000;
+  await cc.issueView.show(s);
+  const moved = go("w2");
+  clock.now += period;
+  t.mock.timers.tick(period);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asked, [["acme/api-server"]], "not the last tab's repos");
+  await lookups.find("w2", ["acme/web"]);
+  await moved;
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/web"]]);
+});
+
 test("after a tab switch, in the PR view and then i or in the issues view, no issues of the last tab show while the list looks up the repos of this one", async (t) => {
   let lookedUp;
   const lookup = new Promise((r) => (lookedUp = r));

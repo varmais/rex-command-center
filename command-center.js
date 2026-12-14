@@ -2492,9 +2492,10 @@ const issueView = {
   start() {},
   show: (s) => rexReady.then(() => issuesOfTab(s)),
   // Load the issues of the tab's repositories into the cache, each with the
-  // time it was fetched.
+  // time it was fetched. Nothing while they are not known: the repositories
+  // in tabRepos may be the last tab's.
   async load(s) {
-    const repos = s.tabRepos;
+    const repos = knownRepos(s);
     if (!repos?.length) return;
     const groups = await github.issues(repos);
     const fetchedAt = nowOf(s);
@@ -2628,10 +2629,11 @@ function reposLabel(repos) {
 
 // Look up the repositories of a tab, then, if the issues view is still on
 // screen, show their issues from the cache, and load them when they are
-// older than refresh_seconds or not in it.
+// older than refresh_seconds or not in it. Nothing when you went to another
+// tab meanwhile: the lookup of that tab does it.
 async function issuesOfTab(s, windowId) {
-  await syncTabRepos(windowId, s);
-  if (s.view === issueView) return refreshIfStale(s);
+  const latest = await syncTabRepos(windowId, s);
+  if (latest && s.view === issueView) return refreshIfStale(s);
 }
 
 // The time on the clock of pane state `s`, in milliseconds.
@@ -3110,16 +3112,18 @@ async function reposOfTab(windowId) {
 
 // Look up the repositories of a tab and lay the list out for them. Only the
 // latest lookup acts, so a fast walk through the tabs ends on the last one.
+// Resolves to whether this lookup was the latest.
 let repoSync = 0;
 
 async function syncTabRepos(windowId, s = ui) {
   const sync = ++repoSync;
   const repos = await reposOfTab(windowId);
-  if (sync !== repoSync) return;
+  if (sync !== repoSync) return false;
   s.tabRepos = repos;
   s.tabMoved = false;
   relayout(s);
   draw();
+  return true;
 }
 
 // A tab switch: the view decides what it means for the list. The tab's
