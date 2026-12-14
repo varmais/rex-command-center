@@ -1,4 +1,5 @@
-// Tests for the parts of command-center.js that do not need Rex or GitHub.
+// Tests for command-center.js. They need neither Rex nor GitHub: GitHub is
+// reached through the github port, and the tests give it a fake `gh`.
 // Run them with: node --test test/
 
 "use strict";
@@ -6,6 +7,145 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const cc = require("../command-center.js");
+// A real response of the search, recorded once, with made-up names.
+const recorded = require("./fixtures/search-response.json");
+
+// A fake `gh` for the GitHub CLI adapter. `reply(args)` gives what gh
+// prints; `calls` records each argv.
+function fakeGh(reply = () => ({})) {
+  const calls = [];
+  const run = async (args) => {
+    calls.push(args);
+    return { error: null, stdout: "", stderr: "", ...reply(args) };
+  };
+  return { run, calls };
+}
+
+const failed = (stderr) => ({ error: Object.assign(new Error("exit 1"), { code: 1 }), stderr });
+
+// A search through the CLI adapter, with `data` as GitHub's answer.
+function searchOf(data, cfg = {}) {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data }) }));
+  return cc.githubCli({ run: gh.run }).search(cc.makeConfig(cfg));
+}
+
+test("search reads a recorded GitHub response: sections, merged PRs and repo settings", async () => {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify(recorded) }));
+  const now = Date.parse("2026-12-14T18:50:00Z");
+  const { prs, hidden } = await cc.githubCli({ run: gh.run }).search(cc.makeConfig({}), now);
+  assert.deepEqual(
+    prs.map((p) => [p.number, p.section]),
+    [
+      [947, "review"],
+      [873, "review"],
+      // Open and merged PRs together, the most recently updated first.
+      [802, "mine"],
+      [946, "mine"],
+      [945, "mine"],
+      [652, "mine"],
+      [875, "mine"],
+      [801, "mine"],
+    ],
+  );
+  const merged = prs.find((p) => p.number === 652);
+  assert.equal(merged.state, "MERGED");
+  assert.equal(merged.mergedAt, Date.parse("2026-12-14T18:46:08Z"));
+  const open = prs.find((p) => p.number === 802);
+  assert.deepEqual(open.methods, ["squash", "merge"]);
+  assert.equal(open.mergeState, "BLOCKED");
+  assert.equal(open.byOther, false);
+  assert.equal(prs.find((p) => p.number === 873).byOther, true);
+  // 12 open, 118 merged and 2 review requests found, 3 + 3 + 2 returned.
+  assert.equal(hidden, 9 + 115);
+  // One gh call, with the three searches as variables.
+  assert.equal(gh.calls.length, 1);
+  const vars = Object.fromEntries(gh.calls[0].filter((a) => /^\w+=/.test(a)).map((a) => [a.split("=")[0], a.slice(a.indexOf("=") + 1)]));
+  assert.equal(vars.q, "is:pr is:open author:@me archived:false sort:updated-desc");
+  assert.equal(vars.merged, "is:pr author:@me archived:false is:merged merged:>=2026-12-14T18:45:00Z sort:updated-desc");
+  assert.equal(vars.withMerged, "true");
+  assert.match(vars.query, /mergeCommitAllowed/);
+});
+
+test("search fails with what gh or GitHub says", async () => {
+  const gh = fakeGh(() => failed("HTTP 401: Bad credentials\nmore"));
+  await assert.rejects(cc.githubCli({ run: gh.run }).search(cc.makeConfig({})), /HTTP 401: Bad credentials$/);
+  const graphql = fakeGh(() => ({ stdout: JSON.stringify({ errors: [{ message: "Field 'x' doesn't exist" }] }) }));
+  await assert.rejects(cc.githubCli({ run: graphql.run }).search(cc.makeConfig({})), /Field 'x' doesn't exist/);
+});
+
+test("merge and approve run gh as you, and fail with what gh says", async () => {
+  const pr = { number: 7, url: "https://github.com/acme/web/pull/7" };
+  const gh = fakeGh();
+  const github = cc.githubCli({ run: gh.run });
+  await github.merge(pr, "squash");
+  await github.merge(pr, "rebase", { admin: true });
+  await github.approve(pr);
+  assert.deepEqual(gh.calls, [
+    ["pr", "merge", pr.url, "--squash"],
+    ["pr", "merge", pr.url, "--rebase", "--admin"],
+    ["pr", "review", pr.url, "--approve"],
+  ]);
+  const refusing = fakeGh(() => failed("GraphQL: Pull request is not mergeable"));
+  await assert.rejects(cc.githubCli({ run: refusing.run }).merge(pr, "squash"), /Pull request is not mergeable/);
+});
+
+test("branchRules reads the rules of a branch and the rulesets that can block a merge, once per repo and branch", async () => {
+  const rules = [
+    { type: "deletion", ruleset_id: 1 },
+    { type: "non_fast_forward", ruleset_id: 1 },
+    { type: "pull_request", ruleset_id: 2 },
+    { type: "required_status_checks", ruleset_id: 2 },
+  ];
+  const gh = fakeGh(([, path]) => {
+    if (path.includes("/rules/branches/")) return { stdout: JSON.stringify(rules) };
+    const id = Number(path.split("/").pop());
+    // Ruleset 1 only stops deletion and force pushes: it must not be needed.
+    if (id === 1) return failed("HTTP 404: Not Found");
+    return { stdout: JSON.stringify({ id, name: `rs${id}`, current_user_can_bypass: "never" }) };
+  });
+  const github = cc.githubCli({ run: gh.run });
+  const got = await github.branchRules("acme/web", "release/v1");
+  assert.deepEqual(got.rules, rules);
+  assert.deepEqual(got.rulesets.map((r) => r.name), ["rs2"]);
+  assert.deepEqual(gh.calls.map((c) => c[1]), [
+    "repos/acme/web/rules/branches/release/v1?per_page=100",
+    "repos/acme/web/rulesets/2",
+  ]);
+  await github.branchRules("acme/web", "release/v1");
+  assert.equal(gh.calls.length, 2);
+});
+
+test("branchRules forgets a lookup that failed", async () => {
+  let fail = true;
+  const gh = fakeGh(() => (fail ? failed("HTTP 502") : { stdout: "[]" }));
+  const github = cc.githubCli({ run: gh.run });
+  await assert.rejects(github.branchRules("acme/web", "main"), /HTTP 502/);
+  fail = false;
+  assert.deepEqual(await github.branchRules("acme/web", "main"), { rules: [], rulesets: [] });
+});
+
+test("open shows the PR through Rex, and through gh when Rex cannot", async () => {
+  const pr = { number: 7, url: "https://github.com/acme/web/pull/7" };
+  const opened = [];
+  const gh = fakeGh();
+  await cc.githubCli({ run: gh.run, openUrl: async (url) => (opened.push(url), {}) }).open(pr);
+  assert.deepEqual(opened, [pr.url]);
+  assert.equal(gh.calls.length, 0);
+  await cc.githubCli({ run: gh.run, openUrl: async () => ({ error: new Error("no client") }) }).open(pr);
+  assert.deepEqual(gh.calls, [["pr", "view", pr.url, "--web"]]);
+});
+
+test("the demo adapter lists made-up PRs and sends nothing", async () => {
+  const github = cc.githubDemo();
+  const { prs, hidden } = await github.search(cc.makeConfig({}));
+  assert.ok(prs.length > 5);
+  assert.ok(prs.every((p) => p.repo.startsWith("acme/")));
+  assert.equal(hidden, 0);
+  for (const send of [() => github.merge(prs[0], "squash"), () => github.approve(prs[0]), () => github.open(prs[0])]) {
+    await assert.rejects(send(), (err) => err.notSent === true && /Demo data: #\d+ is made up/.test(err.message));
+  }
+  assert.deepEqual(await github.branchRules("acme/api-server", "main"), { rules: [], rulesets: [] });
+});
 
 test("parseToml reads strings, numbers, bools and arrays on many lines", () => {
   const cfg = cc.parseToml(`
@@ -73,26 +213,109 @@ test("mergedQuery replaces open with merged in the last merged_minutes", () => {
   assert.equal(cc.mergedQuery(cc.makeConfig({ merged_minutes: 0 }), now), "");
 });
 
-test("freshPrs drops a merged PR merged_minutes after it merged, and nextExpiry says when", () => {
-  const now = Date.parse("2026-12-10T12:00:00.000Z");
-  const min = 60000;
+// The list view of `prs`: `opts` are listView's, with a config and a clock.
+const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const MIN = 60000;
+const view = (prs, opts = {}) => cc.listView(prs, { cfg: cc.makeConfig(opts.cfg || {}), now: NOW, ...opts });
+const numbers = (list) => list.map((p) => p.number);
+const pr = (number, extra = {}) => ({ number, url: `u${number}`, repo: "a/x", section: "mine", state: "OPEN", mergedAt: 0, ...extra });
+
+test("listView drops a merged PR merged_minutes after it merged, and says when the next one goes", () => {
   const prs = [
-    { number: 1, state: "OPEN", mergedAt: 0 },
-    { number: 2, state: "MERGED", mergedAt: now - 1 * min },
-    { number: 3, state: "MERGED", mergedAt: now - 6 * min },
-    { number: 4, state: "MERGED", mergedAt: 0 },
-    { number: 5, state: "MERGED", mergedAt: now - 4 * min },
+    pr(1),
+    pr(2, { state: "MERGED", mergedAt: NOW - 1 * MIN }),
+    pr(3, { state: "MERGED", mergedAt: NOW - 6 * MIN }),
+    pr(4, { state: "MERGED", mergedAt: 0 }),
+    pr(5, { state: "MERGED", mergedAt: NOW - 4 * MIN }),
   ];
-  const numbers = (list) => list.map((p) => p.number);
-  const cfg = cc.makeConfig({});
-  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now)), [1, 2, 4, 5]);
-  assert.equal(cc.nextExpiry(prs, cfg, now), now + 1 * min);
-  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now + 2 * min)), [1, 2, 4]);
-  assert.equal(cc.nextExpiry(prs, cfg, now + 2 * min), now + 4 * min);
-  assert.equal(cc.nextExpiry(prs, cfg, now + 5 * min), 0);
-  const off = cc.makeConfig({ merged_minutes: 0 });
-  assert.deepEqual(numbers(cc.freshPrs(prs, off, now)), [1, 2, 3, 4, 5]);
-  assert.equal(cc.nextExpiry(prs, off, now), 0);
+  const now = view(prs);
+  assert.deepEqual(numbers(now.ordered), [1, 2, 4, 5]);
+  assert.equal(now.nextExpiryAt, NOW + 1 * MIN);
+  const later = view(prs, { now: NOW + 2 * MIN });
+  assert.deepEqual(numbers(later.ordered), [1, 2, 4]);
+  assert.equal(later.nextExpiryAt, NOW + 4 * MIN);
+  assert.equal(view(prs, { now: NOW + 5 * MIN }).nextExpiryAt, 0);
+  const off = view(prs, { cfg: { merged_minutes: 0 } });
+  assert.deepEqual(numbers(off.ordered), [1, 2, 3, 4, 5]);
+  assert.equal(off.nextExpiryAt, 0);
+});
+
+test("listView groups PRs by section and repo, in the order of the search", () => {
+  const { groups, ordered } = view([pr(1, { repo: "a/x" }), pr(2, { repo: "b/y" }), pr(3, { repo: "a/x" })]);
+  assert.deepEqual(
+    groups.map((g) => [g.repo, numbers(g.prs)]),
+    [
+      ["a/x", [1, 3]],
+      ["b/y", [2]],
+    ],
+  );
+  assert.deepEqual(numbers(ordered), [1, 3, 2]);
+  const sections = view([pr(1, { section: "review" }), pr(2)]).groups;
+  assert.deepEqual(
+    sections.map((g) => [g.section, g.repo, g.prs.length]),
+    [
+      ["review", "a/x", 1],
+      ["mine", "a/x", 1],
+    ],
+  );
+});
+
+test("listView heads the sections only when review requests exist", () => {
+  assert.deepEqual(
+    view([pr(1), pr(2)]).lines.map((l) => l.kind),
+    ["repo", "pr", "pr"],
+  );
+  const { lines } = view([pr(3, { section: "review", repo: "b/y" }), pr(1), pr(2), pr(4, { repo: "c/z" })]);
+  assert.deepEqual(
+    lines.map((l) => (l.kind === "section" ? `${l.title} ${l.count}` : l.kind)),
+    ["Review requested 1", "repo", "pr", "gap", "Your pull requests 3", "repo", "pr", "pr", "gap", "repo", "pr"],
+  );
+  assert.deepEqual(
+    lines.filter((l) => l.kind === "pr").map((l) => [l.pr.number, l.index]),
+    [
+      [3, 0],
+      [1, 1],
+      [2, 2],
+      [4, 3],
+    ],
+  );
+});
+
+test("listView in repo scope keeps the PRs of the tab's repositories, or all", () => {
+  const prs = [pr(1, { repo: "Acme/Web" }), pr(2, { repo: "acme/api" }), pr(3, { repo: "acme/api", headRepo: "me/web" })];
+  const shown = (scope, tabRepos) => numbers(view(prs, { scope, tabRepos }).ordered);
+  assert.deepEqual(shown("repo", ["acme/web"]), [1]);
+  assert.deepEqual(shown("repo", ["me/web"]), [3]);
+  assert.deepEqual(shown("repo", ["acme/web", "acme/api"]), [1, 2, 3]);
+  assert.deepEqual(shown("repo", []), [1, 2, 3]);
+  assert.deepEqual(shown("repo", null), [1, 2, 3]);
+  assert.deepEqual(shown("all", ["acme/web"]), [1, 2, 3]);
+});
+
+test("listView keeps the selection on its PR, and on its place when the PR leaves", () => {
+  const prs = [pr(1), pr(2, { state: "MERGED", mergedAt: NOW - 4 * MIN }), pr(3), pr(4)];
+  // PR 3 is selected. PR 2 above it expires: the selection stays on PR 3.
+  const before = view(prs, { selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([before.selected, before.selectedUrl], [2, "u3"]);
+  const after = view(prs, { now: NOW + 2 * MIN, selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([after.selected, after.selectedUrl], [1, "u3"]);
+  // The selected PR expires: the selection goes to the PR that takes its place.
+  const gone = view(prs, { now: NOW + 2 * MIN, selectedUrl: "u2", selected: 1 });
+  assert.deepEqual([gone.selected, gone.selectedUrl], [1, "u3"]);
+  // ...or to the last PR, when it was the last.
+  assert.deepEqual(view(prs, { selectedUrl: "gone", selected: 9 }).selectedUrl, "u4");
+  // With nothing to show, the selection keeps its PR and its place, for
+  // when PRs come back.
+  const empty = view([], { selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([empty.selected, empty.selectedUrl, empty.lines], [2, "u3", []]);
+  const back = view([pr(1), pr(2), pr(5), pr(6)], { selectedUrl: empty.selectedUrl, selected: empty.selected });
+  assert.deepEqual([back.selected, back.selectedUrl], [2, "u5"]);
+});
+
+test("listView counts expiry only for the PRs it shows", () => {
+  const prs = [pr(1, { repo: "a/x" }), pr(2, { repo: "b/y", state: "MERGED", mergedAt: NOW - 1 * MIN })];
+  assert.equal(view(prs, { scope: "repo", tabRepos: ["a/x"] }).nextExpiryAt, 0);
+  assert.equal(view(prs).nextExpiryAt, NOW + 4 * MIN);
 });
 
 test("toPr reads when a PR merged", () => {
@@ -100,7 +323,7 @@ test("toPr reads when a PR merged", () => {
   assert.equal(cc.toPr({ number: 1, url: "u", state: "OPEN", mergedAt: null }).mergedAt, 0);
 });
 
-test("combinePrs shows each PR one time, newest first", () => {
+test("search shows each PR one time, newest first", async () => {
   const node = (number, updatedAt, state = "OPEN") => ({
     number,
     url: `https://github.com/acme/web/pull/${number}`,
@@ -113,12 +336,12 @@ test("combinePrs shows each PR one time, newest first", () => {
     open: { nodes: [node(3, "2026-12-10T10:00:00Z"), node(1, "2026-12-01T10:00:00Z"), null] },
     merged: { nodes: [node(2, "2026-12-10T11:00:00Z", "MERGED"), node(3, "2026-12-10T10:00:00Z")] },
   };
-  const numbers = (prs) => prs.map((p) => p.number);
-  assert.deepEqual(numbers(cc.combinePrs(data, cc.makeConfig({}))), [2, 3, 1]);
+  const numbers = ({ prs }) => prs.map((p) => p.number);
+  assert.deepEqual(numbers(await searchOf(data)), [2, 3, 1]);
   // A query with its own sort keeps the order: the open PRs, then the merged PRs.
-  assert.deepEqual(numbers(cc.combinePrs(data, cc.makeConfig({ query: "is:pr sort:created-asc" }))), [3, 1, 2]);
-  assert.deepEqual(numbers(cc.combinePrs({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } }, cc.makeConfig({}))), [5]);
-  assert.deepEqual(cc.combinePrs(undefined, cc.makeConfig({})), []);
+  assert.deepEqual(numbers(await searchOf(data, { query: "is:pr sort:created-asc" })), [3, 1, 2]);
+  assert.deepEqual(numbers(await searchOf({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } })), [5]);
+  assert.deepEqual(await searchOf({}), { prs: [], hidden: 0 });
 });
 
 test("ciState: one failure fails, a running check is pending", () => {
@@ -286,21 +509,6 @@ test("keys reads arrows, mouse reports, Escape and plain keys", () => {
   ]);
 });
 
-test("groupByRepo keeps the order of the search", () => {
-  const groups = cc.groupByRepo([
-    { repo: "a/x", number: 1 },
-    { repo: "b/y", number: 2 },
-    { repo: "a/x", number: 3 },
-  ]);
-  assert.deepEqual(
-    groups.map((g) => [g.repo, g.prs.map((p) => p.number)]),
-    [
-      ["a/x", [1, 3]],
-      ["b/y", [2]],
-    ],
-  );
-});
-
 test("makeConfig reads review_query and merge_method", () => {
   assert.equal(cc.makeConfig({}).review_query, "is:pr is:open review-requested:@me archived:false");
   assert.equal(cc.makeConfig({ review_query: "" }).review_query, "");
@@ -319,7 +527,7 @@ test("reviewQuery has the excluded repos and drafts of query, and is empty when 
   assert.equal(cc.reviewQuery(cc.makeConfig({ review_query: "" })), "");
 });
 
-test("combinePrs puts review requests first, once, and marks PRs by other people", () => {
+test("search puts review requests first, once, and marks PRs by other people", async () => {
   const node = (number, updatedAt, author) => ({
     number,
     url: `https://github.com/acme/web/pull/${number}`,
@@ -334,7 +542,7 @@ test("combinePrs puts review requests first, once, and marks PRs by other people
     open: { nodes: [node(1, "2026-12-10T12:00:00Z", "me"), node(2, "2026-12-10T09:00:00Z", "ann")] },
     review: { nodes: [node(3, "2026-12-01T10:00:00Z", "bob"), node(2, "2026-12-10T09:00:00Z", "ann"), node(4, "2026-12-09T10:00:00Z", null)] },
   };
-  const prs = cc.combinePrs(data, cc.makeConfig({}));
+  const { prs } = await searchOf(data);
   assert.deepEqual(
     prs.map((p) => [p.number, p.section, p.author, p.byOther]),
     [
@@ -345,14 +553,13 @@ test("combinePrs puts review requests first, once, and marks PRs by other people
     ],
   );
   // Without a viewer, no PR counts as someone else's.
-  assert.equal(cc.combinePrs({ open: data.open }, cc.makeConfig({}))[1].byOther, false);
+  assert.equal((await searchOf({ open: data.open })).prs[1].byOther, false);
 });
 
-test("hiddenCount adds up what each search left out", () => {
+test("search counts what each search left out", async () => {
   const nodes = (n) => Array.from({ length: n }, () => ({}));
-  assert.equal(cc.hiddenCount({ open: { issueCount: 73, nodes: nodes(50) }, review: { issueCount: 2, nodes: nodes(2) } }), 23);
-  assert.equal(cc.hiddenCount({ open: { issueCount: 3, nodes: nodes(3) }, merged: { issueCount: 60, nodes: nodes(50) } }), 10);
-  assert.equal(cc.hiddenCount(undefined), 0);
+  assert.equal((await searchOf({ open: { issueCount: 73, nodes: nodes(50) }, review: { issueCount: 2, nodes: nodes(2) } })).hidden, 23);
+  assert.equal((await searchOf({ open: { issueCount: 3, nodes: nodes(3) }, merged: { issueCount: 60, nodes: nodes(50) } })).hidden, 10);
 });
 
 test("toPr reads the details of a PR", () => {
@@ -383,43 +590,6 @@ test("toPr reads the details of a PR", () => {
   assert.equal(pr.moreComments, true);
 });
 
-test("buildLines heads the sections only when review requests exist", () => {
-  const mine = [{ section: "mine", repo: "a/x", prs: [{ number: 1 }, { number: 2 }] }];
-  assert.deepEqual(
-    cc.buildLines(mine).map((l) => l.kind),
-    ["repo", "pr", "pr"],
-  );
-  const both = [{ section: "review", repo: "b/y", prs: [{ number: 3 }] }, ...mine, { section: "mine", repo: "c/z", prs: [{ number: 4 }] }];
-  const lines = cc.buildLines(both);
-  assert.deepEqual(
-    lines.map((l) => (l.kind === "section" ? `${l.title} ${l.count}` : l.kind)),
-    ["Review requested 1", "repo", "pr", "gap", "Your pull requests 3", "repo", "pr", "pr", "gap", "repo", "pr"],
-  );
-  assert.deepEqual(
-    lines.filter((l) => l.kind === "pr").map((l) => [l.pr.number, l.index]),
-    [
-      [3, 0],
-      [1, 1],
-      [2, 2],
-      [4, 3],
-    ],
-  );
-});
-
-test("groupByRepo keeps a repo in two sections apart", () => {
-  const groups = cc.groupByRepo([
-    { section: "review", repo: "a/x", number: 1 },
-    { section: "mine", repo: "a/x", number: 2 },
-  ]);
-  assert.deepEqual(
-    groups.map((g) => [g.section, g.repo, g.prs.length]),
-    [
-      ["review", "a/x", 1],
-      ["mine", "a/x", 1],
-    ],
-  );
-});
-
 test("detailLine says branch, size, author, review, merge state and labels", () => {
   const pr = {
     state: "OPEN",
@@ -446,25 +616,128 @@ test("detailLine says branch, size, author, review, merge state and labels", () 
   assert.equal(cc.detailLine({ ...pr, state: "MERGED", labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · merged");
   assert.equal(cc.detailLine({ ...pr, draft: true, labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · draft");
   assert.equal(cc.detailLine(null), "");
+  // The same conflict rule as m: CONFLICTING counts while the state is UNKNOWN.
+  assert.match(cc.detailLine({ ...pr, mergeable: "CONFLICTING", mergeState: "UNKNOWN", labels: [] }), /· review required · merge conflicts ·/);
 });
 
-test("merge and approve refuse what GitHub would refuse", () => {
-  const pr = { number: 5, state: "OPEN", draft: false, mergeable: "MERGEABLE", byOther: true };
-  assert.equal(cc.mergeRefusal(pr), "");
-  assert.match(cc.mergeRefusal({ ...pr, draft: true }), /draft/);
-  assert.match(cc.mergeRefusal({ ...pr, mergeable: "CONFLICTING" }), /conflicts/);
-  assert.match(cc.mergeRefusal({ ...pr, state: "MERGED" }), /is merged/);
-  assert.equal(cc.approveRefusal(pr), "");
-  assert.match(cc.approveRefusal({ ...pr, byOther: false }), /your own PR/);
-  assert.match(cc.approveRefusal({ ...pr, state: "CLOSED" }), /is closed/);
+// A PR that GitHub blocks, by someone else, in a repo that allows all methods.
+const blockedPr = {
+  number: 5,
+  repo: "acme/web",
+  url: "https://github.com/acme/web/pull/5",
+  base: "main",
+  state: "OPEN",
+  draft: false,
+  mergeable: "MERGEABLE",
+  mergeState: "BLOCKED",
+  byOther: true,
+  canAdmin: false,
+  methods: [],
+};
+
+// A fake GitHub port: branchRules answers with `rules` and `rulesets`, and
+// each action is recorded in `sent`.
+function fakeGithub({ rules = [], rulesets = [], fail = null } = {}) {
+  const sent = [];
+  return {
+    sent,
+    branchRules: async () => (fail ? Promise.reject(new Error(fail)) : { rules, rulesets }),
+    merge: async (pr, method, { admin = false } = {}) => {
+      if (fail) throw new Error(fail);
+      sent.push(["merge", pr.number, method, admin]);
+    },
+    approve: async (pr) => {
+      if (fail) throw new Error(fail);
+      sent.push(["approve", pr.number]);
+    },
+  };
+}
+
+const ask = (kind, pr, opts = {}) =>
+  cc.question(kind, pr, { cfg: cc.makeConfig(opts.cfg || {}), github: opts.github || fakeGithub() });
+
+test("m asks for the methods the repository allows, merge_method first", async () => {
+  const q = await ask("merge", blockedPr);
+  assert.equal(q.prompt, "Merge #5 of acme/web: s squash · c merge commit · r rebase · any other key cancels");
+  assert.equal(q.danger, false);
+  assert.deepEqual(Object.keys(q.answers), ["s", "c", "r"]);
+  assert.deepEqual([q.answers.c.method, q.answers.c.admin], ["merge", false]);
+  const keys = async (pr, cfg) => Object.keys((await ask("merge", pr, { cfg })).answers);
+  assert.deepEqual(await keys(blockedPr, { merge_method: "rebase" }), ["r", "c", "s"]);
+  assert.deepEqual(await keys({ ...blockedPr, methods: ["merge", "rebase"] }), ["c", "r"]);
 });
 
-test("mergeChoices offers the methods the repository allows, merge_method first", () => {
-  const keys = (pr, preferred) => cc.mergeChoices(pr, preferred).map((c) => `${c.key}:${c.method}`);
-  assert.deepEqual(keys({ methods: [] }, "squash"), ["s:squash", "c:merge", "r:rebase"]);
-  assert.deepEqual(keys({ methods: [] }, "rebase"), ["r:rebase", "c:merge", "s:squash"]);
-  assert.deepEqual(keys({ methods: ["merge", "rebase"] }, "squash"), ["c:merge", "r:rebase"]);
-  assert.deepEqual(keys({}, "merge"), ["c:merge", "s:squash", "r:rebase"]);
+test("m and M refuse what GitHub would refuse, and say why", async () => {
+  const message = async (kind, pr) => (await ask(kind, pr)).message;
+  for (const kind of ["merge", "admin"]) {
+    assert.match(await message(kind, { ...blockedPr, draft: true }), /#5 is a draft/);
+    assert.match(await message(kind, { ...blockedPr, state: "MERGED" }), /#5 is merged/);
+    assert.match(await message(kind, { ...blockedPr, mergeable: "CONFLICTING" }), /#5 has merge conflicts/);
+    // GitHub can say DIRTY before it says CONFLICTING: one rule for both.
+    assert.match(await message(kind, { ...blockedPr, mergeable: "UNKNOWN", mergeState: "DIRTY" }), /#5 has merge conflicts/);
+  }
+  assert.match(await message("admin", { ...blockedPr, mergeState: "CLEAN" }), /#5 is ready to merge: m merges it without admin/);
+});
+
+test("a asks for y, and refuses your own PR or a closed one", async () => {
+  const q = await ask("approve", blockedPr);
+  assert.match(q.prompt, /^Approve #5 of acme\/web by @/);
+  assert.deepEqual(Object.keys(q.answers), ["y"]);
+  assert.match((await ask("approve", { ...blockedPr, byOther: false })).message, /your own PR/);
+  assert.match((await ask("approve", { ...blockedPr, state: "CLOSED" })).message, /#5 is closed/);
+});
+
+test("M asks in red when you can bypass every ruleset that blocks the merge", async () => {
+  // An org baseline (no force push, no deletion) and a PR gate (reviews and
+  // checks), as GitHub lists them. viewerCanMergeAsAdmin is false for a PR
+  // that only rulesets block, also for a bypass actor: the ruleset decides.
+  const rules = [
+    { type: "non_fast_forward", ruleset_id: 1 },
+    { type: "deletion", ruleset_id: 1 },
+    { type: "pull_request", ruleset_id: 2 },
+    { type: "required_status_checks", ruleset_id: 2 },
+  ];
+  const baseline = { id: 1, name: "baseline", current_user_can_bypass: "never" };
+  const gate = (bypass) => ({ id: 2, name: "pr-gate", current_user_can_bypass: bypass });
+  const admin = (rulesets, pr = blockedPr) => ask("admin", pr, { github: fakeGithub({ rules, rulesets }) });
+
+  const q = await admin([baseline, gate("pull_requests_only")]);
+  assert.equal(q.danger, true);
+  assert.equal(q.prompt, "ADMIN MERGE #5 of acme/web, past pr-gate on main: s squash · c merge commit · r rebase · any other key cancels");
+  assert.deepEqual([q.answers.s.method, q.answers.s.admin], ["squash", true]);
+  assert.ok((await admin([gate("always")])).prompt);
+  assert.equal((await admin([gate("never")], { ...blockedPr, canAdmin: true })).message, "Cannot merge #5 as admin: you cannot bypass pr-gate on main");
+});
+
+test("M falls back to classic branch protection, and says when it cannot read the rules", async () => {
+  const none = fakeGithub();
+  assert.match((await ask("admin", { ...blockedPr, canAdmin: true }, { github: none })).prompt, /past the rules of main/);
+  assert.equal((await ask("admin", blockedPr, { github: none })).message, "Cannot merge #5 as admin: GitHub does not let you merge past the rules of main");
+  const down = fakeGithub({ fail: "HTTP 502" });
+  assert.equal((await ask("admin", blockedPr, { github: down })).message, "Could not read the rules of main in acme/web: HTTP 502");
+});
+
+test("perform sends the chosen answer to GitHub and says how it went", async () => {
+  const github = fakeGithub();
+  const q = await ask("merge", blockedPr);
+  assert.equal(q.answers.s.doing, "Merging (squash)");
+  assert.deepEqual(await cc.perform(q.answers.s, blockedPr, github), { ok: true, message: "Merged (squash) #5" });
+  const y = (await ask("approve", blockedPr)).answers.y;
+  assert.deepEqual(await cc.perform(y, blockedPr, github), { ok: true, message: "Approved #5" });
+  assert.deepEqual(github.sent, [
+    ["merge", 5, "squash", false],
+    ["approve", 5],
+  ]);
+  const refused = await cc.perform(q.answers.s, blockedPr, fakeGithub({ fail: "Pull request is not mergeable" }));
+  assert.deepEqual(refused, { ok: false, message: "Could not merge #5: Pull request is not mergeable" });
+});
+
+test("perform in demo mode says that nothing was sent", async () => {
+  const q = await ask("merge", blockedPr);
+  assert.deepEqual(await cc.perform(q.answers.s, blockedPr, cc.githubDemo()), {
+    ok: false,
+    message: "Demo data: #5 is made up, nothing was sent",
+  });
 });
 
 test("toPr reads the merge methods and the admin merge of a PR", () => {
@@ -485,56 +758,9 @@ test("toPr reads the merge methods and the admin merge of a PR", () => {
   );
 });
 
-test("bypassVerdict: the rulesets that block a merge decide, then classic protection", () => {
-  // The rules of a branch with an org baseline (no force push, no deletion)
-  // and a PR gate (reviews and checks), as GitHub lists them.
-  const rules = [
-    { type: "non_fast_forward", ruleset_id: 1 },
-    { type: "deletion", ruleset_id: 1 },
-    { type: "pull_request", ruleset_id: 2 },
-    { type: "required_status_checks", ruleset_id: 2 },
-    { type: "non_fast_forward", ruleset_id: 2 },
-  ];
-  const gate = (bypass) => ({ id: 2, name: "pr-gate", current_user_can_bypass: bypass });
-  const baseline = { id: 1, name: "baseline", current_user_can_bypass: "never" };
-
-  // viewerCanMergeAsAdmin is false for a PR that only rulesets block, also
-  // for a bypass actor. The ruleset says yes.
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [baseline, gate("pull_requests_only")], base: "main" }), {
-    ok: true,
-    past: ["pr-gate"],
-  });
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("always")] }), { ok: true, past: ["pr-gate"] });
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("never")], base: "main", canAdmin: true }), {
-    ok: false,
-    reason: "you cannot bypass pr-gate on main",
-  });
-  // No ruleset blocks: classic branch protection decides.
-  assert.deepEqual(cc.bypassVerdict({ rules: rules.slice(0, 2), rulesets: [], canAdmin: true }), { ok: true, past: [] });
-  assert.deepEqual(cc.bypassVerdict({ rules: [], rulesets: [], base: "main" }), {
-    ok: false,
-    reason: "GitHub does not let you merge past the rules of main",
-  });
-});
-
 test("rulesPath keeps the slashes of a branch and encodes the rest", () => {
   assert.equal(cc.rulesPath("acme/web", "main"), "repos/acme/web/rules/branches/main?per_page=100");
   assert.equal(cc.rulesPath("acme/web", "release/v1#2"), "repos/acme/web/rules/branches/release/v1%232?per_page=100");
-});
-
-test("inScope keeps the PRs of the tab's repositories, or all", () => {
-  const prs = [
-    { number: 1, repo: "Acme/Web" },
-    { number: 2, repo: "acme/api" },
-    { number: 3, repo: "acme/api", headRepo: "me/web" },
-  ];
-  const numbers = (list) => list.map((p) => p.number);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web"])), [1]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["me/web"])), [3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web", "acme/api"])), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", [])), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", null)), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "all", ["acme/web"])), [1, 2, 3]);
 });
 
 test("scopeLabel says which repo the list shows", () => {
