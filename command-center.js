@@ -40,6 +40,8 @@ const CONFIG_PATH =
   join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "rex", "command-center.toml");
 const STATE_DIR = join(process.env.XDG_STATE_HOME || join(HOME, ".local", "state"), "rex", "command-center");
 const WIDTH_PATH = join(STATE_DIR, "width.json");
+// Whether the list shows all PRs or the PRs of the repo of your tab (`f`).
+const SCOPE_PATH = join(STATE_DIR, "scope.json");
 const SNAPSHOT_LUA = join(__dirname, "lib", "snapshot.lua");
 const TERMINAL_FLAVOR = "com.superlogical.terminal.shell";
 // The label of the block of the list. `--open` finds the list by it.
@@ -1128,7 +1130,7 @@ function watchTabs() {
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const msg = parseJson(buffer.slice(0, nl));
       buffer = buffer.slice(nl + 1);
-      if (msg?.type === "tab" && msg.window_id) selectTabPr(msg.window_id);
+      if (msg?.type === "tab" && msg.window_id) onTab(msg.window_id);
     }
   });
   child.on("error", () => {}); // "close" comes next
@@ -1178,8 +1180,13 @@ const ui = {
   prs: [],
   // How many PRs the searches found beyond the 50 of each search.
   hidden: 0,
-  // An action that waits for `y`: { prompt, action }.
+  // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
+  // "all", or "repo": only the PRs of the repositories of the tab you are in.
+  scope: "all",
+  // The repositories of the tab you are in, in lower case. null until the
+  // list has looked.
+  tabRepos: null,
   groups: [],
   lines: [],
   selected: 0,
@@ -1216,6 +1223,15 @@ function flash(message) {
   draw();
 }
 
+// Lay the list out again from ui.prs, the scope and the repositories of the
+// tab. The selection stays on the same PR, also when it moved.
+function relayout() {
+  ui.groups = groupByRepo(inScope(ui.prs, ui.scope, ui.tabRepos));
+  ui.lines = buildLines(ui.groups);
+  const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
+  select(at >= 0 ? at : ui.selected);
+}
+
 async function refresh() {
   if (ui.loading) return;
   clearTimeout(ui.refreshTimer);
@@ -1233,11 +1249,7 @@ async function refresh() {
     ui.error = err.message;
   }
   ui.loading = false;
-  ui.groups = groupByRepo(ui.prs);
-  ui.lines = buildLines(ui.groups);
-  // Stay on the same PR after a refresh, also when it moved.
-  const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
-  select(at >= 0 ? at : ui.selected);
+  relayout();
   draw();
   // The list starts on the PR of the tab you are in.
   if (first && ui.loaded) selectTabPr();
@@ -1250,8 +1262,9 @@ function header(w) {
   // Each search returns its first 50 PRs. Say so when it found more, so a
   // short list is not read as all of your work.
   const more = ui.loaded && ui.hidden ? ` +${ui.hidden} more` : "";
-  const count = ui.loaded ? ` ${ui.prs.length}${more}` : "";
-  const left = ` ${title}${count}`;
+  const count = ui.loaded ? ` ${ordered().length}${more}` : "";
+  const scope = scopeLabel(ui.scope, ui.tabRepos);
+  const left = ` ${title}${count}${scope ? ` · ${scope}` : ""}`;
   let status = "";
   let paint = dim;
   if (ui.loading) {
@@ -1265,7 +1278,7 @@ function header(w) {
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
-  return ` ${bold(title)}${dim(count)}${gap}${paint(status)}`;
+  return ` ${bold(title)}${dim(count)}${scope ? dim(` · ${scope}`) : ""}${gap}${paint(status)}`;
 }
 
 // Keep the selected PR on the screen, and its repository and section headings
@@ -1282,15 +1295,18 @@ function body(w, height) {
   if (!ui.lines.length) {
     if (!ui.loaded && !ui.error) return [`  ${dim("Loading pull requests…")}`];
     if (!ui.loaded) return [`  ${red(fit(ui.error, w - 2))}`, `  ${dim("r to retry")}`];
+    if (ui.prs.length) return [`  No pull requests in ${fit(scopeLabel(ui.scope, ui.tabRepos), w - 21)}`, `  ${dim("f shows all")}`];
     return [`  No pull requests match`, `  ${dim(fit(ui.cfg.query, w - 2))}`];
   }
   const selLine = ui.lines.findIndex((l) => l.kind === "pr" && l.index === ui.selected);
   scrollTo(selLine, height);
   const visible = ui.lines.slice(ui.scroll, ui.scroll + height);
-  return bodyLines(visible, columns(ui.prs, w), w, ui.selected);
+  return bodyLines(visible, columns(ordered(), w), w, ui.selected);
 }
 
-const HINT = "↑↓ move  ⏎ open  m merge  a approve  r refresh  q quit";
+function hint() {
+  return `↑↓ move  ⏎ open  m merge  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+}
 // The screen row (from 1, as mouse reports count) of the first list line:
 // below the header and the blank line under it.
 const BODY_ROW = 3;
@@ -1310,7 +1326,7 @@ function draw() {
   lines.length = rows - 2;
   lines.push(` ${dim(fit(detailLine(ui.lines.length ? ordered()[ui.selected] : null), w - 1))}`);
   if (ui.confirm) lines.push(` ${(ui.confirm.danger ? red : yellow)(fit(ui.confirm.prompt, w - 1))}`);
-  else lines.push(` ${dim(fit(ui.flash || HINT, w - 1))}`);
+  else lines.push(` ${dim(fit(ui.flash || hint(), w - 1))}`);
   process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\r\n")}\x1b[J`);
 }
 
@@ -1327,6 +1343,96 @@ function openSelected() {
       if (g.error) flash(`Could not open #${pr.number}: ${ghError(g)}`);
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// This repo or all
+//
+// `f` switches between all PRs and the PRs of the repositories of the tab
+// you are in: the repositories of the remotes of each checkout in the tab.
+// When you go to another tab, the list looks again. A tab with no checkout
+// shows all PRs, and the header says so. The list remembers the choice in
+// ~/.local/state/rex/command-center/scope.json.
+// ---------------------------------------------------------------------------
+
+// The PRs that the list shows. In "repo" scope, a PR counts when its
+// repository, or the fork with its branch, is one of `repos` (lower case).
+// When `repos` is empty or not known yet, all PRs count.
+function inScope(prs, scope, repos) {
+  if (scope !== "repo" || !repos?.length) return prs;
+  return prs.filter((pr) => [pr.repo, pr.headRepo].some((r) => r && repos.includes(r.toLowerCase())));
+}
+
+// What the header says about the scope. "" for all PRs.
+function scopeLabel(scope, repos) {
+  if (scope !== "repo") return "";
+  if (!repos) return "finding the repo of this tab…";
+  if (!repos.length) return "no repo in this tab, showing all";
+  return repos.length > 1 ? `${repos[0]} +${repos.length - 1}` : repos[0];
+}
+
+function rememberedScope() {
+  try {
+    return parseJson(readFileSync(SCOPE_PATH, "utf8"))?.scope === "repo" ? "repo" : "all";
+  } catch {
+    return "all";
+  }
+}
+
+function rememberScope(scope) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(SCOPE_PATH, JSON.stringify({ scope }));
+  } catch {
+    // Not remembered: the next list shows all PRs.
+  }
+}
+
+// The repositories of the checkouts in tab `windowId` (without an ID, the
+// tab you are in), in lower case, those of the focused pane first. [] when
+// no pane of the tab is in a git checkout.
+async function reposOfTab(windowId) {
+  if (DEMO) return ["acme/api-server"];
+  if (!OWN_BLOCK) return [];
+  const snap = await snapshot();
+  const id = windowId || ownSession(snap)?.active_window_id;
+  const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
+  looks.sort((a, b) => Number(b.pane.focused) - Number(a.pane.focused));
+  return [...new Set(looks.flatMap((l) => l.repos))];
+}
+
+// Look up the repositories of a tab and lay the list out for them. Only the
+// latest lookup acts, so a fast walk through the tabs ends on the last one.
+let repoSync = 0;
+
+async function syncTabRepos(windowId) {
+  const sync = ++repoSync;
+  const repos = await reposOfTab(windowId);
+  if (sync !== repoSync) return;
+  ui.tabRepos = repos;
+  relayout();
+  draw();
+}
+
+// A tab switch: in "repo" scope, show the PRs of the new tab first, then
+// select the PR of the tab.
+async function onTab(windowId) {
+  if (ui.scope === "repo") await syncTabRepos(windowId);
+  selectTabPr(windowId);
+}
+
+async function toggleScope() {
+  ui.scope = ui.scope === "repo" ? "all" : "repo";
+  rememberScope(ui.scope);
+  if (ui.scope === "all") {
+    relayout();
+    return flash("Showing all PRs");
+  }
+  ui.tabRepos = null;
+  relayout();
+  draw();
+  await syncTabRepos();
+  flash(ui.tabRepos?.length ? `Showing the PRs of ${scopeLabel("repo", ui.tabRepos)}` : "No repo in this tab: showing all PRs");
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,6 +1663,8 @@ function onKey(key, quit) {
       return mergeSelected();
     case "a":
       return approveSelected();
+    case "f":
+      return toggleScope();
   }
 }
 
@@ -1591,7 +1699,9 @@ function runPane() {
   // The ages and the "updated" clock get old between refreshes.
   setInterval(draw, 30000).unref();
 
+  ui.scope = rememberedScope();
   refresh();
+  if (ui.scope === "repo") syncTabRepos();
   watchTabs();
   process.on("exit", () => follower?.child.kill());
   noteWidth();
@@ -1722,6 +1832,8 @@ if (require.main === module) {
     detailLine,
     mergeRefusal,
     mergeChoices,
+    inScope,
+    scopeLabel,
     offersAdmin,
     approveRefusal,
     ciState,

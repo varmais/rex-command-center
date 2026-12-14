@@ -73,6 +73,7 @@ These keys work in the list:
 | `r` | Refresh now. |
 | `m` | Merge the selected PR. The list asks for the method first. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
+| `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
 | `q`, `Esc` | Close the list. Rex closes its pane. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
@@ -138,6 +139,25 @@ These rules find the tab of a PR:
 
 A click goes to a tab in another session only through the Rex app that shows
 the list. If no Rex app shows the list, a click does not change other sessions.
+
+## This repo or all
+
+`f` switches the list between all PRs and the PRs of the repo of the tab you
+are in. The header then names the repo:
+
+```text
+ Pull requests 3 · acme/api-server
+```
+
+The repo comes from the git checkouts of the panes in the tab, with all their
+remotes. So a clone of a fork shows the PRs of the fork and of its upstream,
+and a tab with two checkouts shows the PRs of both. A PR also counts when its
+branch is in the fork of the tab. When you go to another tab, the list looks
+again. A tab with no checkout shows all PRs, and the header says so.
+
+The list remembers the choice in
+`~/.local/state/rex/command-center/scope.json`, so a new list starts the same
+way.
 
 ## Merge and approve
 

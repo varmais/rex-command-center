@@ -450,3 +450,26 @@ test("offersAdmin only when GitHub allows it and the PR is not ready", () => {
   assert.equal(cc.offersAdmin({ canAdmin: true, mergeState: "CLEAN" }), false);
   assert.equal(cc.offersAdmin({ canAdmin: false, mergeState: "BLOCKED" }), false);
 });
+
+test("inScope keeps the PRs of the tab's repositories, or all", () => {
+  const prs = [
+    { number: 1, repo: "Acme/Web" },
+    { number: 2, repo: "acme/api" },
+    { number: 3, repo: "acme/api", headRepo: "me/web" },
+  ];
+  const numbers = (list) => list.map((p) => p.number);
+  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web"])), [1]);
+  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["me/web"])), [3]);
+  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web", "acme/api"])), [1, 2, 3]);
+  assert.deepEqual(numbers(cc.inScope(prs, "repo", [])), [1, 2, 3]);
+  assert.deepEqual(numbers(cc.inScope(prs, "repo", null)), [1, 2, 3]);
+  assert.deepEqual(numbers(cc.inScope(prs, "all", ["acme/web"])), [1, 2, 3]);
+});
+
+test("scopeLabel says which repo the list shows", () => {
+  assert.equal(cc.scopeLabel("all", ["acme/web"]), "");
+  assert.equal(cc.scopeLabel("repo", null), "finding the repo of this tab…");
+  assert.equal(cc.scopeLabel("repo", []), "no repo in this tab, showing all");
+  assert.equal(cc.scopeLabel("repo", ["acme/web"]), "acme/web");
+  assert.equal(cc.scopeLabel("repo", ["me/web", "acme/web"]), "me/web +1");
+});
