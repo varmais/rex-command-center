@@ -1,5 +1,7 @@
 // Tests for command-center.js. They need neither Rex nor GitHub: GitHub is
-// reached through the github port, and the tests give it a fake `gh`.
+// reached through the github port, and the tests give it a fake `gh`. Rex is
+// reached through the Rex port, and the tests give it an in-memory bridge, or
+// a JS peer on a real socket in place of lib/bridge.lua.
 // Run them with: node --test test/
 
 "use strict";

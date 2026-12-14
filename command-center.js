@@ -1090,14 +1090,8 @@ const BRIDGE_RESTART_MS = 5000;
 
 // `onChange()` runs when the bridge turns off for good, so the list can say
 // why.
-function bridgeConnection({
-  start,
-  onChange = () => {},
-  timeoutMs = BRIDGE_TIMEOUT_MS,
-  restartMs = BRIDGE_RESTART_MS,
-  timers = globalThis,
-  sock = socketPath(),
-}) {
+function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
+  const sock = socketPath();
   const pending = new Map();
   const listeners = [];
   let server = null;
@@ -1133,7 +1127,7 @@ function bridgeConnection({
         failPending(fail);
         return onChange();
       }
-      restart = timers.setTimeout(launch, restartMs);
+      restart = timers.setTimeout(launch, BRIDGE_RESTART_MS);
     });
   }
 
@@ -1200,7 +1194,7 @@ function bridgeConnection({
       const timer = timers.setTimeout(() => {
         pending.delete(id);
         reject(new Error(`no answer from Rex to ${request.method}`));
-      }, timeoutMs);
+      }, BRIDGE_TIMEOUT_MS);
       pending.set(id, { resolve, reject, timer });
       conn.write(`${JSON.stringify({ id, ...request })}\n`);
     });
@@ -1235,7 +1229,7 @@ function bridgeConnection({
           // Only you can connect to it.
           fs.chmodSync(sock, 0o600);
           process.on("exit", removeSocket);
-          wait = timers.setTimeout(opened, timeoutMs);
+          wait = timers.setTimeout(opened, BRIDGE_TIMEOUT_MS);
           launch();
         });
       });
@@ -1381,7 +1375,7 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     }
   });
 
-  // The block keeps its ID when its tab moves to another session, so ask for
+  // The pane keeps its ID when its tab moves to another session, so ask for
   // its session each time.
   async function ownSession() {
     for (const { session_id: id } of listOf((await call("session.list", {}))?.sessions)) {
