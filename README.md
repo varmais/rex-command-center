@@ -80,8 +80,9 @@ These keys work in the list:
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
 | `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
+| `/` | In the issues list: [search](#search-the-issues) the titles and numbers of the issues. |
 | `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
-| `q`, `Esc` | Close the list. Rex closes its pane. |
+| `q`, `Esc` | Close the list. Rex closes its pane. In the issues list, `Esc` first clears the search, if there is one. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
 computer with the Rex app, also when the Rex server is on another machine. If
@@ -230,6 +231,29 @@ The refresh timer refreshes only the list you see. `i` loads the list it
 shows. The list remembers which one you saw last in
 `~/.local/state/rex/command-center/view.json`, next to `scope.json`, so a new
 list opens in it.
+
+### Search the issues
+
+`/` opens a search field on the bottom line, and the list shows only the
+issues that match as you type. An issue matches when its title has the text
+in it, in any case, or when its number starts with the text, with or without
+`#`: `#512` and `512` both find issue 512. While the field is open, every key
+types into it, also `q`, `j` and `i`. Backspace deletes.
+
+`⏎` keeps the search and goes back to moving through the list. `Esc` clears
+the search, in the field or in the list. `/` again edits the search you
+have. The header shows the search in quotes:
+
+```text
+ Issues 3 · acme/api-server · "login"                          updated 12:03
+```
+
+The search covers only the issues that the list loaded, the newest 100 of
+each repo; the header's `+N more` says when a repo has more. The selection
+stays on its issue while the issue still matches, and otherwise goes to the
+first match. When no issue matches, the list says so. Each tab's repos keep
+their own search while the list runs, so a tab you come back to shows the
+search you left it with. The search is not saved.
 
 ## Merge and approve
 

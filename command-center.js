@@ -1139,15 +1139,17 @@ function bodyLines(lines, cols, w, selected) {
 //   groups                 the port's [{ repo, total, labels, issues }]
 //   selectedUrl, selected  the selected issue, and its place in the list
 //
+//   search                 the `/` search: only the issues that match it show
+//
 // Returns { items, lines, selected, selectedUrl }, with the selection placed
 // as placeSelection() does.
-function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
+function issueLayout(groups, { search = "", selectedUrl = "", selected = 0 } = {}) {
   const lines = [];
   const items = [];
   for (const g of groups) {
-    if (!g.issues.length) continue;
+    const issues = filterIssues(g.issues, { search }).sort((a, b) => b.createdAt - a.createdAt);
+    if (!issues.length) continue;
     if (lines.length) lines.push({ kind: "gap" });
-    const issues = [...g.issues].sort((a, b) => b.createdAt - a.createdAt);
     lines.push({ kind: "repo", repo: g.repo, count: issues.length });
     for (const issue of issues) {
       lines.push({ kind: "issue", issue, index: items.length });
@@ -1155,6 +1157,19 @@ function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
     }
   }
   return { items, lines, ...placeSelection(items, selectedUrl, selected) };
+}
+
+// The issues that match the `/` search, in their order. An issue matches
+// when its title has the search in it, in any case, or when its number
+// starts with the search's digits, with or without "#": "#5" and "5" find
+// #512 as you type it. An empty search matches every issue.
+function filterIssues(issues, { search = "" } = {}) {
+  const text = search.trim().toLowerCase();
+  const digits = /^#?(\d+)$/.exec(text)?.[1];
+  return issues.filter((issue) => {
+    if (digits && String(issue.number).startsWith(digits)) return true;
+    return issue.title.toLowerCase().includes(text);
+  });
 }
 
 // The labels of `issue`, as plain text: "bug, ui".
@@ -2173,6 +2188,8 @@ function noteWidth() {
 //   help(s)              { keys, mouse, tables } for the help panel: its own
 //                        keys and mouse actions, and tables of [title, rows]
 //   keys                 { key: (s) => … } for the keys the pane leaves to it
+//   escape(s)            optional: Esc in the list. True when the view used
+//                        it (to clear a filter); else Esc closes the list
 //   open(item)           ⏎, o and a double-click
 //   click(item)          a click on an item, after it is selected
 //   start(s)             when the pane starts, before the first load
@@ -2211,6 +2228,12 @@ const ui = {
   // repositories they are of (the tab's when they were asked for).
   issueGroups: [],
   issueRepos: null,
+  // The issues view's filters of each set of tab repositories, by their
+  // JSON: see issueFilter(). Kept while the list runs, not saved.
+  issueFilters: {},
+  // A text field on the bottom line that takes every key, while it is open:
+  // see openField().
+  field: null,
   // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
   // Counts the keys and clicks, so a question that waited for GitHub knows
@@ -2332,15 +2355,26 @@ const issueView = {
     // Each repository gives its newest 100 open issues. Say how many more
     // it has, so a full list is not read as all of them.
     const more = shown ? s.issueGroups.reduce((n, g) => n + Math.max(0, g.total - g.issues.length), 0) : 0;
+    const { search } = issueFilter(s);
+    const repos = reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []);
     return {
       title: "Issues",
       count: shown ? ` ${s.items.length}${more ? ` +${more} more` : ""}` : "",
-      note: reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []),
+      note: [repos, search && `"${search}"`].filter(Boolean).join(" · "),
     };
   },
   detail: issueDetail,
   keys: {
     i: (s) => switchView(s),
+    "/": (s) => searchIssues(s),
+  },
+  // Esc clears the search first, and closes the list only when there is none.
+  escape(s) {
+    const filter = issueFilter(s);
+    if (!filter.search) return false;
+    filter.search = "";
+    refilter(s);
+    return true;
   },
   open: (issue) => openInBrowser(issue, github.openIssue),
   // A click only selects: an issue has no tab.
@@ -2356,9 +2390,10 @@ const issueView = {
   tab: (s, windowId) => issuesOfTab(s, windowId),
   layout(s) {
     const groups = issuesShown(s) ? s.issueGroups : [];
-    return { ...issueLayout(groups, { selectedUrl: s.selectedUrl, selected: s.selected }), nextExpiryAt: 0 };
+    const { search } = issueFilter(s);
+    return { ...issueLayout(groups, { search, selectedUrl: s.selectedUrl, selected: s.selected }), nextExpiryAt: 0 };
   },
-  hint: () => "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit",
+  hint: () => "h help  ↑↓ move  ⏎ open  / search  i PRs  r refresh  q quit",
   rows: (lines, s, w) => issueRows(lines, issueColumns(s.items, w), w, s.selected),
   empty(s, w) {
     if (!s.tabRepos) return [`  ${dim("Finding the repo of this tab…")}`];
@@ -2370,6 +2405,10 @@ const issueView = {
     }
     if (!s.issueGroups.length) {
       return [`  No issues on GitHub for ${fit(reposLabel(s.tabRepos), w - 26)}`, `  ${dim(fit("issues are turned off, or the repo is not on GitHub", w - 2))}`];
+    }
+    const { search } = issueFilter(s);
+    if (search && s.issueGroups.some((g) => g.issues.length)) {
+      return [`  ${fit(`No issues match "${search}"`, w - 2)}`, `  ${dim("Esc clears the search")}`];
     }
     return [`  No open issues in ${fit(reposLabel(s.issueGroups.map((g) => g.repo)), w - 20)}`];
   },
@@ -2388,6 +2427,37 @@ ui.view = prView;
 // Whether the issues view has the issues of the tab's repositories.
 function issuesShown(s) {
   return loadOf(s, issueView).loaded && JSON.stringify(s.issueRepos) === JSON.stringify(s.tabRepos);
+}
+
+// The filters of the issues view for the tab you are in: { search }. Each
+// set of tab repositories has its own, so a tab you come back to shows the
+// filters you left it with.
+function issueFilter(s) {
+  s.issueFilters ??= {};
+  return (s.issueFilters[JSON.stringify(s.tabRepos || [])] ??= { search: "" });
+}
+
+// Lay the list out again for a filter that changed. The selection stays on
+// its issue while the issue still shows, and goes to the first one when not.
+function refilter(s) {
+  const url = s.selectedUrl;
+  relayout(s);
+  if (s.items.length && s.selectedUrl !== url) select(0, s);
+}
+
+// `/`: the search field, with the search of the tab's repositories in it.
+// The list filters on every key.
+function searchIssues(s) {
+  const filter = issueFilter(s);
+  openField(s, {
+    prompt: "/",
+    hint: "⏎ keep  Esc clear",
+    text: filter.search,
+    change(text) {
+      filter.search = text;
+      refilter(s);
+    },
+  });
 }
 
 // The repositories, as the header says them: the first, and how many more.
@@ -2603,6 +2673,8 @@ const PR_HELP_MOUSE = [
 
 const ISSUE_HELP_KEYS = [
   ["⏎  o", "Open the selected issue in your browser"],
+  ["/", "Search the titles and numbers of the loaded issues: ⏎ keeps, Esc clears"],
+  ["Esc", "Clear the search, if there is one (else close the list)"],
   ["i", "Show your pull requests"],
 ];
 
@@ -2693,6 +2765,8 @@ function footer(w, s = ui) {
   if (s.confirm) {
     const paint = s.confirm.danger ? red : yellow;
     lines.push(...wrap(s.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));
+  } else if (s.field) {
+    lines.push(` ${fieldLine(s.field, room)}`);
   } else if (s.flash) {
     lines.push(...wrap(s.flash, room, MESSAGE_LINES).map((l) => ` ${dim(l)}`));
   } else {
@@ -2700,6 +2774,17 @@ function footer(w, s = ui) {
     lines.push(` ${dim(fit(hint, room))}`);
   }
   return lines;
+}
+
+// The text field: its prompt, the end of its text that fits, a cursor, and
+// its keys when they fit too.
+function fieldLine({ prompt, text, hint }, room) {
+  const keys = `  ${hint}`;
+  const space = room - width(prompt) - 1; // the cursor takes a cell
+  const showKeys = width(text) + width(keys) <= space;
+  let shown = text;
+  while (width(shown) > Math.max(0, space)) shown = [...shown].slice(1).join("");
+  return `${prompt}${shown}${inverse(" ")}${showKeys ? dim(keys) : ""}`;
 }
 
 // How many rows the list has now: the screen without the header, the blank
@@ -3078,6 +3163,35 @@ function onMouse({ button, row, press }, s = ui) {
   else s.view.click(s.items[line.index]);
 }
 
+// A text field on the bottom line: `change(text)` hears each edit. It takes
+// every key while it is open, so `q`, `j` or `i` type themselves.
+function openField(s, { prompt, hint, text = "", change }) {
+  s.field = { prompt, hint, text, change };
+}
+
+// A key while the field is open: a character types, Backspace deletes, ⏎
+// closes the field and keeps the text, and Esc clears the text and closes
+// it. The mouse and the other keys do nothing.
+function fieldKey(key, s) {
+  const field = s.field;
+  if (typeof key !== "string") return;
+  if (key === "\r") {
+    s.field = null;
+    return;
+  }
+  if (key === "esc") {
+    s.field = null;
+    field.text = "";
+  } else if (key === "\x7f" || key === "\b") {
+    field.text = [...field.text].slice(0, -1).join("");
+  } else if (key.length === 1 && key >= " ") {
+    field.text += key;
+  } else {
+    return;
+  }
+  field.change(field.text);
+}
+
 // A key while the help is open: the arrows, the pages and the wheel scroll
 // it, and any other key or a click closes it. So `q` and Esc close the help,
 // not the list.
@@ -3110,12 +3224,15 @@ function onKey(key, quit, s = ui) {
     if (choice) return choice();
     return flash("Cancelled", s);
   }
+  if (s.field) return fieldKey(key, s);
   if (s.help) return helpKey(key, s);
   if (typeof key === "object") return onMouse(key, s);
   const page = Math.max(1, listHeight(s) - 1);
   switch (key) {
-    case "q":
     case "esc":
+      if (s.view.escape?.(s)) return;
+      return quit();
+    case "q":
     case "\x03": // Ctrl-C
       return quit();
     case "up":
@@ -3246,6 +3363,7 @@ if (require.main === module) {
     mergedQuery,
     listView,
     issueLayout,
+    filterIssues,
     issueDetail,
     rulesPath,
     question,
