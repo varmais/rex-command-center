@@ -200,6 +200,13 @@ Each row is the issue's number, title, labels and age. The age is the time
 since the issue was opened, and the newest issues come first. When the pane
 is narrow, the labels go first, so that the title has room.
 
+Labels show in their GitHub colours, as on GitHub: on the label's colour, in
+black or white text, whichever reads better on it. That needs a terminal with
+truecolor, as Rex's is. A label with no colour, and every label when the list
+has no colour (`once`, or output that is not a terminal), is dim text. The
+detail line and the [label picker](#filter-by-labels) show labels the same
+way.
+
 The repo comes from the git checkouts of the panes in the tab, as for
 [`f`](#this-repo-or-all). A tab with several repos, such as a clone of a fork
 with the fork and its upstream as remotes, lists the issues of each repo

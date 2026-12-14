@@ -93,7 +93,7 @@ let rex;
 
 function useSettings(s) {
   settings = s;
-  ({ bold, dim, red, yellow, inverse } = stylesOf(s));
+  ({ bold, dim, red, yellow, inverse, label } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
   rex = rexFor(s, { store, follow: () => ui.cfg.follow, onTab: (id) => onTab(id), onChange: () => draw() });
@@ -922,12 +922,53 @@ function pad(str, cells) {
   return str + " ".repeat(Math.max(0, cells - width(str)));
 }
 
+// `lines`, which wrap() or fit() made of `text`, styled: each span of `text`
+// ({ from, to, paint }) with its paint, and the rest with `rest`. Styles go
+// on after the text is measured and cut, so they never change a width. A
+// line that was cut keeps the style of each part up to its "…"; a line not
+// found in `text` is all `rest`.
+function paintLines(lines, text, spans, rest) {
+  let at = 0;
+  return lines.map((line) => {
+    let body = line;
+    let start = text.indexOf(body, at);
+    let cut = "";
+    if (start < 0 && line.endsWith("…")) {
+      body = line.slice(0, -1);
+      start = text.indexOf(body, at);
+      cut = "…";
+    }
+    if (start < 0) return rest(line);
+    at = start + body.length;
+    let out = "";
+    for (let pos = start; pos < at; ) {
+      const span = spans.find((sp) => sp.from <= pos && pos < sp.to);
+      const next = Math.min(at, span ? span.to : Math.min(Infinity, ...spans.map((sp) => sp.from).filter((f) => f > pos)));
+      out += (span ? span.paint : rest)(text.slice(pos, next));
+      pos = next;
+    }
+    return out + rest(cut);
+  });
+}
+
 // The styles of the text, with colour or without, as `settings` say. Each
 // style closes with its own off code, not a full reset, so a dim title in the
 // selected (reversed) row stays reversed.
+//
+// label(text, hex) draws a label as GitHub does: on its colour (truecolor),
+// in black or white, whichever reads better on it. A label with no colour is
+// dim, as all labels are without colour.
 function stylesOf({ color }) {
   const style = (on, off) => (s) => (color && s ? `\x1b[${on}m${s}\x1b[${off}m` : s);
-  return { bold: style(1, 22), dim: style(2, 22), red: style(31, 39), yellow: style(33, 39), inverse: style(7, 27) };
+  const dim = style(2, 22);
+  const label = (text, hex) => {
+    if (!color || !text || !/^[0-9a-f]{6}$/i.test(hex)) return dim(text);
+    const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    // Perceived lightness, as GitHub picks the text colour of a label.
+    const ink = (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? "0;0;0" : "255;255;255";
+    return `\x1b[48;2;${r};${g};${b}m\x1b[38;2;${ink}m${text}\x1b[39;49m`;
+  };
+  return { bold: style(1, 22), dim, red: style(31, 39), yellow: style(33, 39), inverse: style(7, 27), label };
 }
 
 // The styles in use. useSettings() sets them from the settings.
@@ -936,6 +977,7 @@ let dim;
 let red;
 let yellow;
 let inverse;
+let label;
 
 function age(ms) {
   const m = Math.floor(Math.max(0, Date.now() - ms) / 60000);
@@ -1200,6 +1242,16 @@ function labelNames(issue) {
   return issue.labels.map((l) => l.name).join(", ");
 }
 
+// Where each label is in labelNames(), from `from` on, with its colour: the
+// spans of paintLines().
+function labelSpans(labels, from = 0) {
+  return labels.map((l) => {
+    const span = { from, to: from + l.name.length, paint: (text) => label(text, l.color) };
+    from = span.to + 2;
+    return span;
+  });
+}
+
 // One line about the selected issue, under the list:
 //   #512 · @maija · assigned @teemu · 4 comments · bug, ui
 // Nobody assigned and no comments say nothing. Every label shows, also
@@ -1239,7 +1291,8 @@ function issueLine(issue, cols, w, selected) {
   const labels = names && labelRoom >= LABELS_MIN ? `  ${fit(names, labelRoom)}` : "";
   const title = fit(issue.title, room - width(labels));
   const gap = " ".repeat(Math.max(0, room - width(labels) - width(title)));
-  const row = `${lead}${num} ${title}${gap}${dim(`${labels}${when}`)}`;
+  const painted = labels && `  ${paintLines([labels.slice(2)], names, labelSpans(issue.labels), dim)[0]}`;
+  const row = `${lead}${num} ${title}${gap}${painted}${dim(when)}`;
   return selected ? inverse(row) : row;
 }
 
@@ -2207,6 +2260,9 @@ function noteWidth() {
 //   rows(lines, s, w)    the visible lines of the list, styled, `w` wide
 //   empty(s, w)          the lines in place of the list when it has none
 //   detail(item)         the details of the selected item ("" for none)
+//   spans(item, detail)  optional: the parts of the detail ({ from, to,
+//                        paint }) in a style of their own (see paintLines);
+//                        the rest is dim
 //   hint(s)              the keys on the bottom line
 //   help(s)              { keys, mouse, tables } for the help panel: its own
 //                        keys and mouse actions, and tables of [title, rows]
@@ -2390,6 +2446,8 @@ const issueView = {
     };
   },
   detail: issueDetail,
+  // The labels end the detail line.
+  spans: (issue, detail) => labelSpans(issue.labels, detail.length - labelNames(issue).length),
   keys: {
     i: (s) => switchView(s),
     "/": (s) => searchIssues(s),
@@ -2691,7 +2749,8 @@ function body(w, height, s = ui) {
 // while it is open.
 // ---------------------------------------------------------------------------
 
-// `options` are [{ name, count }]; `on` the names on at first; `empty` what
+// `options` are [{ name, count, color }], where a colour draws the name as a
+// label (see stylesOf); `on` the names on at first; `empty` what
 // it says with no options. ⏎ calls `apply(names)` with the names on, in the
 // order of `options`.
 function openPicker(s, { title, options, on = [], empty, apply }) {
@@ -2712,7 +2771,9 @@ function pickerLines(w, height, s) {
   const nameWidth = Math.min(Math.max(...p.options.map((o) => width(o.name))), w - 10 - countWidth);
   p.options.slice(p.scroll, p.scroll + rows).forEach((o, i) => {
     const mark = p.on.includes(o.name) ? "[x]" : "[ ]";
-    const row = `  ${mark} ${pad(fit(o.name, nameWidth), nameWidth)}  ${String(o.count).padStart(countWidth)}`;
+    const name = fit(o.name, nameWidth);
+    const painted = paintLines([name], o.name, [{ from: 0, to: o.name.length, paint: (text) => label(text, o.color) }], (text) => text)[0];
+    const row = `  ${mark} ${painted}${" ".repeat(nameWidth - width(name))}  ${String(o.count).padStart(countWidth)}`;
     lines.push(p.scroll + i === p.at ? inverse(row) : row);
   });
   return lines;
@@ -2868,8 +2929,10 @@ function screenWidth() {
 // item, then the question, the message or the hint.
 function footer(w, s = ui) {
   const room = w - 1;
-  const detail = s.view.detail(s.lines.length ? s.items[s.selected] : null);
-  const lines = wrap(detail, room, DETAIL_LINES, " · ").map((l) => ` ${dim(l)}`);
+  const item = s.lines.length ? s.items[s.selected] : null;
+  const detail = s.view.detail(item);
+  const spans = item && s.view.spans ? s.view.spans(item, detail) : [];
+  const lines = paintLines(wrap(detail, room, DETAIL_LINES, " · "), detail, spans, dim).map((l) => ` ${l}`);
   if (s.confirm) {
     const paint = s.confirm.danger ? red : yellow;
     lines.push(...wrap(s.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));

@@ -1643,6 +1643,55 @@ test("colour is on in a terminal and off elsewhere, and reaches the styled text"
   for (const name of ["bold", "dim", "red", "yellow", "inverse"]) assert.equal(plain[name]("Keys"), "Keys");
 });
 
+test("a label shows in its GitHub colour, with dark or light text to read on it, and dim without colour", () => {
+  const lit = cc.stylesOf(cc.settingsOf(home, [], { tty: true }));
+  // A dark red takes white text, a yellow black text.
+  assert.equal(lit.label("bug", "d73a4a"), "\x1b[48;2;215;58;74m\x1b[38;2;255;255;255mbug\x1b[39;49m");
+  assert.equal(lit.label("perf", "fbca04"), "\x1b[48;2;251;202;4m\x1b[38;2;0;0;0mperf\x1b[39;49m");
+  // No colour, or one that is not six hex digits: dim text.
+  assert.equal(lit.label("ui", ""), "\x1b[2mui\x1b[22m");
+  assert.equal(lit.label("ui", "red"), "\x1b[2mui\x1b[22m");
+  assert.equal(lit.label("", "d73a4a"), "");
+  const plain = cc.stylesOf(cc.settingsOf(home, [], { tty: false }));
+  assert.equal(plain.label("bug", "d73a4a"), "bug");
+});
+
+// Text as the terminal shows it, without its escape codes.
+const unstyled = (str) => str.replace(/\x1b\[[0-9;]*m/g, "");
+const BUG = "\x1b[48;2;215;58;74m\x1b[38;2;255;255;255m";
+const GOOD = "\x1b[48;2;112;87;255m\x1b[38;2;255;255;255m";
+const OFF = "\x1b[39;49m";
+
+test("labels show in their colours in rows, the detail line and the picker, which fit as without colour", (t) => {
+  cc.useSettings(cc.settingsOf({ HOME: "/home/ann" }, [], { tty: true }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const labels = [{ name: "bug", color: "d73a4a" }, { name: "ui", color: "" }, { name: "good first issue", color: "7057ff" }];
+  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(512, { title: "Login fails on Safari", labels }), issue(98)], { labels })] }));
+  // The row: each label in its colour, the cut one too, and the separators dim.
+  const rows = cc.issueView.rows(s.lines, s, 45);
+  assert.equal(unstyled(rows[1]), "  #512 Login fails on Safari   bug, ui, good…");
+  assert.ok(rows[1].includes(`${BUG}bug${OFF}\x1b[2m, \x1b[22m\x1b[2mui\x1b[22m\x1b[2m, \x1b[22m${GOOD}good${OFF}\x1b[2m…\x1b[22m`), JSON.stringify(rows[1]));
+  assert.ok(rows[1].startsWith("\x1b[7m"), "the selected row is reversed");
+  for (const w of [70, 45, 40, 30]) for (const row of cc.issueView.rows(s.lines, s, w).slice(1)) assert.equal(cc.width(unstyled(row)), w);
+  // The detail line: the labels in colour, on the line they wrap to too, and
+  // the rest dim.
+  const dimmed = (text) => `\x1b[2m${text}\x1b[22m`;
+  s.items[0].comments = 12;
+  assert.deepEqual(cc.footer(40, s).slice(0, 2), [
+    ` ${dimmed("#512 · @maija · 12 comments")}`,
+    ` ${BUG}bug${OFF}${dimmed(", ")}${dimmed("ui")}${dimmed(", ")}${GOOD}good first issue${OFF}`,
+  ]);
+  assert.equal(cc.footer(70, s)[0], ` ${dimmed("#512 · @maija · 12 comments · ")}${BUG}bug${OFF}${dimmed(", ")}${dimmed("ui")}${dimmed(", ")}${GOOD}good first issue${OFF}`);
+  // Cut short: the cut label keeps its colour up to the "…".
+  assert.equal(cc.footer(21, s)[1], ` ${dimmed("12 comments · ")}${BUG}bug${OFF}${dimmed(",")}${dimmed("…")}`);
+  // The picker: each name in its colour, and the selected row reversed.
+  cc.onKey("l", () => {}, s);
+  const picker = cc.body(40, 10, s);
+  assert.deepEqual(picker.slice(1).map(unstyled), ["  [ ] bug               1", "  [ ] ui                1", "  [ ] good first issue  1"]);
+  assert.equal(picker[1], `\x1b[7m  [ ] ${BUG}bug${OFF}               1\x1b[27m`);
+  assert.equal(picker[3], `  [ ] ${GOOD}good first issue${OFF}  1`);
+});
+
 // ---------------------------------------------------------------------------
 // The bridge connection, over a real Unix socket. A JS peer stands in for
 // `nc -U` and lib/bridge.lua: it connects to the socket, reads the requests
