@@ -22,6 +22,9 @@ pull request looks the same in a tab name and in the list.
 - Node.js 18 or later.
 - `git`.
 - The GitHub CLI, [`gh`](https://cli.github.com), logged in.
+- `nc` with `-U` (Unix sockets), for following and for the tabs of PRs. macOS
+  has it. Without it, the list still lists, merges and approves PRs; see
+  [Without nc](#without-nc).
 
 You do not need npm packages or a build step.
 
@@ -96,7 +99,7 @@ session, the list moves to the right edge of that tab, at the width that it
 had. Resize the list one time, and it keeps that width in each tab. The
 program of the list does not stop during the move, so nothing loads again.
 
-The move comes about 0.1 seconds after you switch tabs in the tab bar. So for
+The move comes some milliseconds after you switch tabs in the tab bar. So for
 a short time, you can see the new tab without the list. When you click a PR in
 the list, the list moves into the tab of the PR first, and then Rex shows that
 tab. So you do not see that tab without the list.
@@ -109,7 +112,18 @@ Rex closes the empty tab. This is what Rex does without the list.
 The list follows you only in its own session. If you go to another session,
 the list stays in its tab.
 
-Set `follow = false` to keep the list in the tab where you opened it.
+Set `follow = false` to keep the list in the tab where you opened it. A
+change of `follow` applies at the next refresh, without a new list.
+
+### Without nc
+
+The list reaches Rex through a small Rex script, the bridge, that talks to
+the list over a Unix socket with `nc -U`. If Rex cannot run `nc`, or its `nc`
+has no `-U`, the header says `Rex features off` and why. The list then works
+as it does outside Rex: it lists, merges and approves PRs, but it does not
+follow you, go to the tab of a PR or select the PR of a tab, and `f` shows all
+PRs. Install an `nc` with `-U` (the OpenBSD netcat has it) and open the list
+again.
 
 ## PRs and their tabs
 
@@ -333,18 +347,25 @@ shows without a new list. The file is `rex/command-center.toml` in
   with `rex do`. It reads each session, tab and pane, with the folder, the
   agent and the width of each terminal. One process reads all of this, not one
   `rex` command for each pane.
-- **Events.** While the list runs, it also runs
-  [`lib/follow.lua`](lib/follow.lua) with `rex do`. This script stays
-  connected to the Rex server and gets the events of the session of the list.
-  On a tab switch (`active_window_changed`), it moves the list, and it tells
-  the list to select the PR of the new tab. On a change of the layout
-  (`session_view_changed`), it looks for a list that is alone in a tab. If the
-  script stops, the list starts it again after 5 seconds.
-- **The move.** `follow.lua` moves the list with `session.move_block`, beside
-  the top pane at the right edge of the new tab. If the list had the focus,
-  the focus goes back to the pane that you used last in that tab. The script
-  does not start a process for each API call, so a move takes some
-  milliseconds.
+- **The bridge.** While the list runs, it also runs
+  [`lib/bridge.lua`](lib/bridge.lua) with `rex do`. This script stays
+  connected to the Rex server. It talks to the list over a Unix socket in the
+  temp folder, one for each list, which the list removes when it exits. A Rex
+  script cannot read its input without stopping its events, so the script
+  runs `nc -U` and talks through it. The bridge sends the events of the
+  session of the list (`active_window_changed`, `session_view_changed`) and
+  runs the Rex calls that the list asks for. It decides nothing: the rules are
+  in the list, where the tests reach them. A call takes some milliseconds. A
+  call fails at once while the bridge is down, and after 3 seconds without an
+  answer. If the bridge stops (when the Rex server restarts, for example), the
+  list starts it again after 5 seconds.
+- **The move.** On a tab switch, the list moves itself with
+  `session.move_block`, beside the top pane at the right edge of the new tab,
+  and selects the PR of the new tab. If the list had the focus, the focus goes
+  back to the pane that you used last in that tab. On a change of the layout,
+  the list looks, 0.2 seconds after the last change, for a list that is alone
+  in a tab you are in. After it takes you out of such a tab, it waits a second
+  before it does that again.
 - **The width.** The list saves its width in columns in
   `~/.local/state/rex/command-center/width.json` (under `XDG_STATE_HOME` if
   you set it). It saves the width only when it shares its tab, the tab is not
