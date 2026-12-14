@@ -74,6 +74,7 @@ These keys work in the list:
 | `m` | Merge the selected PR. The list asks for the method first. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
+| `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
 | `q`, `Esc` | Close the list. Rex closes its pane. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the

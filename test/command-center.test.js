@@ -473,3 +473,12 @@ test("scopeLabel says which repo the list shows", () => {
   assert.equal(cc.scopeLabel("repo", ["acme/web"]), "acme/web");
   assert.equal(cc.scopeLabel("repo", ["me/web", "acme/web"]), "me/web +1");
 });
+
+test("helpLines lists every key, the marks and the configuration, within the width", () => {
+  const lines = cc.helpLines(70);
+  const text = lines.join("\n");
+  for (const key of ["⏎  o", "m ", "a ", "f ", "r ", "h  ?", "q  Esc"]) assert.ok(text.includes(`  ${key}`), key);
+  for (const mark of ["📝", "✋", "✅", "❌", "🟡", "🔀", "💬", "🟣"]) assert.ok(text.includes(mark), mark);
+  assert.ok(text.includes("is:pr is:open author:@me archived:false"));
+  for (const line of lines) assert.ok(cc.width(line) <= 70, line);
+});

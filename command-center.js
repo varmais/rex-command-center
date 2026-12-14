@@ -1187,6 +1187,9 @@ const ui = {
   // The repositories of the tab you are in, in lower case. null until the
   // list has looked.
   tabRepos: null,
+  // The help panel (`h`) is open, scrolled this many lines down.
+  help: false,
+  helpScroll: 0,
   groups: [],
   lines: [],
   selected: 0,
@@ -1292,6 +1295,11 @@ function scrollTo(selLine, height) {
 }
 
 function body(w, height) {
+  if (ui.help) {
+    const lines = helpLines(w);
+    ui.helpScroll = Math.max(0, Math.min(ui.helpScroll, lines.length - height));
+    return lines.slice(ui.helpScroll, ui.helpScroll + height);
+  }
   if (!ui.lines.length) {
     if (!ui.loaded && !ui.error) return [`  ${dim("Loading pull requests…")}`];
     if (!ui.loaded) return [`  ${red(fit(ui.error, w - 2))}`, `  ${dim("r to retry")}`];
@@ -1305,7 +1313,83 @@ function body(w, height) {
 }
 
 function hint() {
-  return `↑↓ move  ⏎ open  m merge  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+  if (ui.help) return "↑↓ scroll  any other key closes the help";
+  return `h help  ↑↓ move  ⏎ open  m merge  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+}
+
+// ---------------------------------------------------------------------------
+// Help
+//
+// `h` or `?` shows every key, mouse action and mark in place of the list,
+// and what the list does now. The marks come from the tables that draw
+// them, so the help cannot show a mark that the list does not use.
+// ---------------------------------------------------------------------------
+
+const HELP_KEYS = [
+  ["↑ ↓  k j", "Move the selection"],
+  ["PgUp PgDn", "Move one page"],
+  ["g G  Home End", "Go to the top or the bottom"],
+  ["⏎  o", "Open the selected PR in your browser"],
+  ["m", "Merge the selected PR: s squash, c merge commit, r rebase"],
+  ["", "! merges as admin, past the branch rules, when GitHub lets you"],
+  ["a", "Approve the selected PR (asks y). Only PRs by other people"],
+  ["f", "Show only the PRs of the repo of this tab, or all PRs"],
+  ["r", "Refresh now"],
+  ["h  ?", "Show or hide this help"],
+  ["q  Esc", "Close the list"],
+];
+
+const HELP_MOUSE = [
+  ["Click", "Select a PR, and go to the tab that works on it"],
+  ["Double-click", "Open the PR in your browser"],
+  ["Wheel", "Move the selection"],
+];
+
+function helpMarks() {
+  return [
+    [REVIEW_MARKS.APPROVED, "Approved"],
+    [REVIEW_MARKS.CHANGES_REQUESTED, "A reviewer requested changes"],
+    [CI_MARKS.pass, "The checks passed"],
+    [CI_MARKS.fail, "A check failed"],
+    [CI_MARKS.pending, "Checks still run"],
+    [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
+    [COMMENTS_MARK, "Review threads that nobody resolved"],
+    [MERGED_MARK, `Merged in the last ${ui.cfg.merged_hours} hours`],
+    ["dim", "A draft PR"],
+  ];
+}
+
+// What the list does now, from the configuration and the scope.
+function helpNow() {
+  const cfg = ui.cfg;
+  return [
+    ["Shows", ui.scope === "repo" ? `the PRs of ${scopeLabel("repo", ui.tabRepos)} (f for all)` : "all PRs (f for this repo)"],
+    ["Your PRs", cfg.query],
+    ["Reviews", cfg.review_query || "off (review_query = \"\")"],
+    ["Merge", `${cfg.merge_method} is offered first`],
+    ["Refresh", `every ${cfg.refresh_seconds} seconds`],
+    ["Follow", cfg.follow ? "moves to the tab you go to" : "stays in its tab"],
+    ["Config", CONFIG_PATH.replace(HOME, "~")],
+  ];
+}
+
+// The lines of the help panel, `w` cells wide.
+function helpLines(w) {
+  const lines = [];
+  const table = (title, rows) => {
+    if (lines.length) lines.push("");
+    lines.push(` ${bold(title.toUpperCase())}`);
+    const keyWidth = Math.max(...rows.map(([k]) => width(k)));
+    for (const [k, text] of rows) {
+      const room = w - 4 - keyWidth;
+      lines.push(`  ${pad(k, keyWidth)}  ${room > 0 ? dim(fit(text, room)) : ""}`);
+    }
+  };
+  table("Keys", HELP_KEYS);
+  table("Mouse", HELP_MOUSE);
+  table("Marks", helpMarks());
+  table("Now", helpNow());
+  return lines;
 }
 // The screen row (from 1, as mouse reports count) of the first list line:
 // below the header and the blank line under it.
@@ -1619,6 +1703,21 @@ function onMouse({ button, row, press }) {
   else goToTab(ordered()[line.index]);
 }
 
+// A key while the help is open: the arrows, the pages and the wheel scroll
+// it, and any other key or a click closes it. So `q` and Esc close the help,
+// not the list.
+function helpKey(key) {
+  const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
+  const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+  if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
+  const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
+  if (step) {
+    ui.helpScroll = Math.max(0, ui.helpScroll + step);
+    return;
+  }
+  ui.help = false;
+}
+
 function onKey(key, quit) {
   if (key === "\x03") return quit(); // Ctrl-C, also during a question
   if (ui.confirm) {
@@ -1631,6 +1730,7 @@ function onKey(key, quit) {
     if (choice) return choice();
     return flash("Cancelled");
   }
+  if (ui.help) return helpKey(key);
   if (typeof key === "object") return onMouse(key);
   const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
   switch (key) {
@@ -1663,6 +1763,11 @@ function onKey(key, quit) {
       return mergeSelected();
     case "a":
       return approveSelected();
+    case "h":
+    case "?":
+      ui.help = true;
+      ui.helpScroll = 0;
+      return;
     case "f":
       return toggleScope();
   }
@@ -1834,6 +1939,7 @@ if (require.main === module) {
     mergeChoices,
     inScope,
     scopeLabel,
+    helpLines,
     offersAdmin,
     approveRefusal,
     ciState,
