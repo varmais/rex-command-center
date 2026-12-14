@@ -63,7 +63,7 @@ const DEFAULTS = {
   // The search for the PRs that wait for your review. They show in a section
   // of their own, above your PRs. "" turns the section off.
   review_query: "is:pr is:open review-requested:@me archived:false",
-  // How `m` merges a PR: "squash", "merge" or "rebase".
+  // The merge method that `m` offers first: "squash", "merge" or "rebase".
   merge_method: "squash",
   // Repositories ("owner/name") whose PRs are never listed.
   exclude_repos: [],
@@ -174,11 +174,11 @@ const SEARCH_QUERY = `query($q: String!, $merged: String!, $withMerged: Boolean!
   review: search(query: $review, type: ISSUE, first: 50) @include(if: $withReview) { issueCount nodes { ...pr } }
 }
 fragment pr on PullRequest {
-  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt
+  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt viewerCanMergeAsAdmin
   additions deletions changedFiles
   author { login }
   labels(first: 10) { nodes { name } }
-  repository { nameWithOwner }
+  repository { nameWithOwner squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed }
   baseRefName headRefName headRepository { nameWithOwner }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
     ... on CheckRun { status conclusion }
@@ -247,12 +247,17 @@ function toPr(node, section = "mine") {
     labels: (node.labels?.nodes || []).map((l) => oneLine(l?.name)).filter(Boolean),
     // CLEAN, BEHIND, BLOCKED, DIRTY, UNSTABLE, HAS_HOOKS, DRAFT or UNKNOWN.
     mergeState: node.mergeStateStatus || "",
+    // You can merge it past the rules of its base branch: `gh pr merge --admin`.
+    canAdmin: node.viewerCanMergeAsAdmin === true,
     // More threads than the first 100: the count below is a floor.
     moreComments: (Number(node.reviewThreads?.totalCount) || 0) > threads.length,
     number: node.number,
     title: oneLine(node.title),
     url: node.url,
     repo: oneLine(node.repository?.nameWithOwner),
+    // The merge methods that the repository allows. [] when the search did
+    // not say, and then `m` offers all three.
+    methods: MERGE_METHODS.filter((m) => node.repository?.[`${m === "merge" ? "mergeCommit" : m}MergeAllowed`] === true),
     // Where its commits are: the branch, in this repository or in a fork of
     // it. A click uses this to find the tab that works on the PR.
     branch: node.headRefName || "",
@@ -412,6 +417,8 @@ function demoPrs() {
     ci: "pass",
     mergeable: "MERGEABLE",
     mergeState: "CLEAN",
+    methods: [],
+    canAdmin: false,
     review: "",
     comments: 0,
     moreComments: false,
@@ -423,7 +430,7 @@ function demoPrs() {
     review("acme/web-app", 1293, "feat(search): fuzzy-match customer names", 12, "maija", { labels: ["search"] }),
     review("acme/infra", 90, "fix(dns): lower the TTL before the cutover", 140, "olli", { ci: "pending" }),
     pr("acme/api-server", 482, "feat(auth): rotate session tokens when a role changes", 6, { comments: 2 }),
-    pr("acme/api-server", 479, "fix(billing): round invoice totals per line item", 25, { ci: "fail", review: "CHANGES_REQUESTED", mergeState: "BLOCKED", labels: ["billing", "bug"] }),
+    pr("acme/api-server", 479, "fix(billing): round invoice totals per line item", 25, { ci: "fail", review: "CHANGES_REQUESTED", mergeState: "BLOCKED", labels: ["billing", "bug"], methods: ["squash", "rebase"], canAdmin: true }),
     pr("acme/web-app", 1290, "feat(dashboard): add a weekly usage chart", 48, { review: "APPROVED", comments: 1 }),
     pr("acme/api-server", 476, "chore(deps): bump the Go toolchain to 1.25", 52, { ci: "pending" }),
     pr("acme/web-app", 1288, "fix(auth): keep the session when a tab wakes from sleep", 75, { state: "MERGED" }),
@@ -1302,7 +1309,7 @@ function draw() {
   while (lines.length < rows - 2) lines.push("");
   lines.length = rows - 2;
   lines.push(` ${dim(fit(detailLine(ui.lines.length ? ordered()[ui.selected] : null), w - 1))}`);
-  if (ui.confirm) lines.push(` ${yellow(fit(ui.confirm.prompt, w - 1))}`);
+  if (ui.confirm) lines.push(` ${(ui.confirm.danger ? red : yellow)(fit(ui.confirm.prompt, w - 1))}`);
   else lines.push(` ${dim(fit(ui.flash || HINT, w - 1))}`);
   process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\r\n")}\x1b[J`);
 }
@@ -1326,17 +1333,40 @@ function openSelected() {
 // Actions
 //
 // `m` merges the selected PR and `a` approves it, through `gh`, as you. Each
-// asks first: the hint line shows what will happen, and only `y` does it.
-// Any other key cancels. The list checks what it knows first (a draft, a
-// merge conflict, your own PR), and GitHub decides the rest: a required
-// review or check that is missing makes `gh` fail, and the hint line shows
-// why.
+// asks first: the hint line shows the keys that answer, and any other key
+// cancels. `m` asks for the merge method: `s` squash, `c` merge commit, `r`
+// rebase, only the ones the repository allows. Merge commit is not `m`, so
+// that `m` pressed twice cancels and does not merge. `a` asks for `y`. The
+// list checks what it knows first (a draft, a merge conflict, your own PR),
+// and GitHub decides the rest: a required review or check that is missing
+// makes `gh` fail, and the hint line shows why.
 // ---------------------------------------------------------------------------
 
-function ask(prompt, action) {
+// `choices` maps each key that answers to what it does.
+// `danger` shows the question in red.
+function ask(prompt, choices, danger = false) {
   clearTimeout(ui.flashTimer);
   ui.flash = "";
-  ui.confirm = { prompt, action };
+  ui.confirm = { prompt, choices, danger };
+}
+
+// The key and the words of each merge method, in the order GitHub shows them.
+const METHOD_CHOICES = {
+  merge: { key: "c", label: "merge commit" },
+  squash: { key: "s", label: "squash" },
+  rebase: { key: "r", label: "rebase" },
+};
+
+// The merge methods that `m` offers for `pr`: the ones its repository
+// allows, with `preferred` (merge_method) first. A PR that does not say
+// which methods its repository allows (an old search result, demo data)
+// offers all three, and GitHub refuses a method that is off.
+function mergeChoices(pr, preferred) {
+  const allowed = pr.methods?.length ? pr.methods : MERGE_METHODS;
+  const order = [preferred, ...Object.keys(METHOD_CHOICES)];
+  return [...new Set(order)]
+    .filter((method) => allowed.includes(method))
+    .map((method) => ({ method, ...METHOD_CHOICES[method] }));
 }
 
 // Why `m` cannot merge `pr`, or "" when it can try.
@@ -1365,15 +1395,43 @@ async function act(pr, words, args) {
   refresh();
 }
 
-function mergeSelected() {
+// Whether `m` offers to merge `pr` as an admin, past the rules of its base
+// branch (`gh pr merge --admin`): only when GitHub says that you can, and
+// only when the PR is not ready to merge without it.
+function offersAdmin(pr) {
+  return !!pr.canAdmin && !["CLEAN", "HAS_HOOKS"].includes(pr.mergeState);
+}
+
+// `m` asks for a method. When it may, it also offers `!`, which asks again
+// for an admin merge, in red. So a merge past the branch rules takes two
+// keys and a question that looks different.
+function mergeSelected(admin = false) {
   const pr = ordered()[ui.selected];
   if (!pr) return;
   const refusal = mergeRefusal(pr);
   if (refusal) return flash(refusal);
-  const method = ui.cfg.merge_method;
-  ask(`Merge #${pr.number} of ${pr.repo} (${method})? y merges, any other key cancels`, () =>
-    act(pr, { doing: "Merging", done: "Merged", verb: "merge" }, ["pr", "merge", pr.url, `--${method}`]),
+  const choices = mergeChoices(pr, ui.cfg.merge_method);
+  const as = admin ? " as admin" : "";
+  const answers = Object.fromEntries(
+    choices.map((c) => [
+      c.key,
+      () =>
+        act(pr, { doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" }, [
+          "pr",
+          "merge",
+          pr.url,
+          `--${c.method}`,
+          ...(admin ? ["--admin"] : []),
+        ]),
+    ]),
   );
+  const keys = choices.map((c) => `${c.key} ${c.label}`);
+  if (!admin && offersAdmin(pr)) {
+    answers["!"] = () => mergeSelected(true);
+    keys.push("! as admin");
+  }
+  const what = admin ? `ADMIN MERGE #${pr.number} of ${pr.repo}, past the branch rules` : `Merge #${pr.number} of ${pr.repo}`;
+  ask(`${what}: ${keys.join(" · ")} · any other key cancels`, answers, admin);
 }
 
 function approveSelected() {
@@ -1381,9 +1439,9 @@ function approveSelected() {
   if (!pr) return;
   const refusal = approveRefusal(pr);
   if (refusal) return flash(refusal);
-  ask(`Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`, () =>
-    act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, ["pr", "review", pr.url, "--approve"]),
-  );
+  ask(`Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`, {
+    y: () => act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, ["pr", "review", pr.url, "--approve"]),
+  });
 }
 
 // Escape sequences for the keys that the list uses. A mouse report becomes
@@ -1460,9 +1518,11 @@ function onKey(key, quit) {
   if (ui.confirm) {
     // A mouse release, a motion or the wheel is not an answer.
     if (typeof key === "object" && (!key.press || key.button & 96)) return;
-    const { action } = ui.confirm;
+    const { choices } = ui.confirm;
     ui.confirm = null;
-    if (key === "y" || key === "Y") return action();
+    const answer = typeof key === "string" ? key.toLowerCase() : "";
+    const choice = Object.hasOwn(choices, answer) && choices[answer];
+    if (choice) return choice();
     return flash("Cancelled");
   }
   if (typeof key === "object") return onMouse(key);
@@ -1661,6 +1721,8 @@ if (require.main === module) {
     buildLines,
     detailLine,
     mergeRefusal,
+    mergeChoices,
+    offersAdmin,
     approveRefusal,
     ciState,
     prMarks,

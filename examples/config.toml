@@ -39,5 +39,6 @@ follow = true
 # and show_drafts as query. "" turns the section off.
 review_query = "is:pr is:open review-requested:@me archived:false"
 
-# How `m` merges the selected PR: "squash", "merge" or "rebase".
+# The merge method that `m` offers first: "squash", "merge" or "rebase".
+# `m` offers only the methods that the repository allows.
 merge_method = "squash"

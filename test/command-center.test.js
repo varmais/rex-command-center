@@ -424,3 +424,29 @@ test("merge and approve refuse what GitHub would refuse", () => {
   assert.match(cc.approveRefusal({ ...pr, byOther: false }), /your own PR/);
   assert.match(cc.approveRefusal({ ...pr, state: "CLOSED" }), /is closed/);
 });
+
+test("mergeChoices offers the methods the repository allows, merge_method first", () => {
+  const keys = (pr, preferred) => cc.mergeChoices(pr, preferred).map((c) => `${c.key}:${c.method}`);
+  assert.deepEqual(keys({ methods: [] }, "squash"), ["s:squash", "c:merge", "r:rebase"]);
+  assert.deepEqual(keys({ methods: [] }, "rebase"), ["r:rebase", "c:merge", "s:squash"]);
+  assert.deepEqual(keys({ methods: ["merge", "rebase"] }, "squash"), ["c:merge", "r:rebase"]);
+  assert.deepEqual(keys({}, "merge"), ["c:merge", "s:squash", "r:rebase"]);
+});
+
+test("toPr reads the merge methods and the admin merge of a PR", () => {
+  const pr = cc.toPr({
+    number: 1,
+    url: "u",
+    viewerCanMergeAsAdmin: true,
+    repository: { nameWithOwner: "a/b", squashMergeAllowed: true, mergeCommitAllowed: false, rebaseMergeAllowed: true },
+  });
+  assert.deepEqual(pr.methods, ["squash", "rebase"]);
+  assert.equal(pr.canAdmin, true);
+  assert.deepEqual(cc.toPr({ number: 1, url: "u", repository: { nameWithOwner: "a/b" } }).methods, []);
+});
+
+test("offersAdmin only when GitHub allows it and the PR is not ready", () => {
+  assert.equal(cc.offersAdmin({ canAdmin: true, mergeState: "BLOCKED" }), true);
+  assert.equal(cc.offersAdmin({ canAdmin: true, mergeState: "CLEAN" }), false);
+  assert.equal(cc.offersAdmin({ canAdmin: false, mergeState: "BLOCKED" }), false);
+});

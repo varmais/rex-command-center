@@ -71,7 +71,7 @@ These keys work in the list:
 | `PgUp` `PgDn`, `g` `G` | Move one page, to the top, or to the bottom. |
 | `⏎`, `o` | Open the selected PR in your browser. |
 | `r` | Refresh now. |
-| `m` | Merge the selected PR, with the method of `merge_method`. The list asks first. |
+| `m` | Merge the selected PR. The list asks for the method first. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `q`, `Esc` | Close the list. Rex closes its pane. |
 
@@ -142,13 +142,26 @@ the list. If no Rex app shows the list, a click does not change other sessions.
 ## Merge and approve
 
 `m` merges the selected PR and `a` approves it, through `gh`, as you. Each
-asks first, in the line at the bottom of the list:
+asks first, in the line at the bottom of the list. `m` asks for the merge
+method, and offers only the methods that the repository allows:
 
 ```text
- Merge #479 of acme/api-server (squash)? y merges, any other key cancels
+ Merge #479 of acme/api-server: s squash · c merge commit · r rebase · any other key cancels
 ```
 
-Only `y` does it. Any other key, `Esc` too, cancels and leaves the list open.
+`s` runs `gh pr merge --squash`, `c` runs `--merge` and `r` runs `--rebase`.
+`merge_method` sets the method that the question shows first. A merge commit
+is `c`, not `m`, so `m` pressed twice cancels and does not merge.
+
+When GitHub lets you merge the PR past the rules of its base branch, and the
+PR is not ready to merge without that, the question also offers `! as admin`.
+`!` asks again, in red, and the method key then runs `gh pr merge --admin`:
+
+```text
+ ADMIN MERGE #479 of acme/api-server, past the branch rules: s squash · r rebase · any other key cancels
+```
+
+`a` asks for `y`. Any other key, `Esc` too, cancels and leaves the list open.
 The list does not ask when it already knows the answer: a draft, a PR with
 merge conflicts, and your own PR for `a`. GitHub decides the rest. If a
 required review or check is missing, `gh` fails and the bottom line shows
@@ -217,7 +230,7 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `refresh_seconds` | `120` | How often the list refreshes by itself. The minimum is 30. |
 | `follow` | `true` | Move the list to the tab you go to. `false` keeps it in its tab. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
-| `merge_method` | `"squash"` | How `m` merges: `"squash"`, `"merge"` or `"rebase"`. |
+| `merge_method` | `"squash"` | The merge method that `m` offers first: `"squash"`, `"merge"` or `"rebase"`. |
 
 `query` takes anything that the GitHub search box takes:
 
