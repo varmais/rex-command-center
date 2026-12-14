@@ -22,8 +22,8 @@ pull request looks the same in a tab name and in the list.
 - Node.js 18 or later.
 - `git`.
 - The GitHub CLI, [`gh`](https://cli.github.com), logged in.
-- `nc` with `-U` (Unix sockets), for following and for the tabs of PRs. macOS
-  has it. Without it, the list still lists, merges and approves PRs; see
+- `nc` with `-U` (Unix sockets), for `open`, following and the tabs of PRs.
+  macOS has it. Without it, the list still lists, merges and approves PRs; see
   [Without nc](#without-nc).
 
 You do not need npm packages or a build step.
@@ -61,7 +61,8 @@ Rex terminal:
 
 The list opens at the right edge of the tab you are in, at the width that you
 gave it last. If the list is open already, the command goes to it and does not
-open a second list.
+open a second list. If `open` cannot open the list, it says why and exits
+with status 1.
 
 These keys work in the list:
 
@@ -122,7 +123,8 @@ the list over a Unix socket with `nc -U`. If Rex cannot run `nc`, or its `nc`
 has no `-U`, the header says `Rex features off` and why. The list then works
 as it does outside Rex: it lists, merges and approves PRs, but it does not
 follow you, go to the tab of a PR or select the PR of a tab, and `f` shows all
-PRs. Install an `nc` with `-U` (the OpenBSD netcat has it) and open the list
+PRs. `open` cannot open the list at all: it says why and exits with status
+1. Install an `nc` with `-U` (the OpenBSD netcat has it) and open the list
 again.
 
 ## PRs and their tabs
@@ -375,8 +377,15 @@ shows without a new list. The file is `rex/command-center.toml` in
   columns, and that is not your width.
 - **Its own pane.** Rex sets `REX_BLOCK` in each terminal, and a block keeps
   its ID when it moves to another tab. So the list always knows its pane. The
-  pane has the label `Command Center`. `open` finds the list by this label and
-  by its process.
+  pane has the label `Command Center`.
+- **`open`.** `open` starts a bridge of its own, the same way the list does,
+  and stops it before it exits. It opens the list beside the pane where you
+  asked for it: the pane of the palette action (`block=ID`), the terminal
+  where you ran the command, or else the focused pane of the active tab. It
+  places the list as following does, so the list does not jump at the first
+  tab switch. It finds a list that runs by its label and by the script that
+  its node runs, which Rex gives for each terminal. A pane with the label
+  that runs anything else is a husk (see below).
 - **The environment.** The list reads its environment once, when it starts.
   A pane that `open` starts gets the environment of the Rex server, not of
   your shell. So `open` gives the new pane the rex command, demo mode, the

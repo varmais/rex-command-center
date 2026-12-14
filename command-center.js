@@ -23,7 +23,7 @@
 
 "use strict";
 
-const { execFile, spawn, spawnSync } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const { readFileSync, writeFileSync, mkdirSync } = fs;
 const net = require("node:net");
@@ -996,22 +996,12 @@ async function printOnce(cfg) {
 // Rex
 // ---------------------------------------------------------------------------
 
-function rexSync(args) {
-  return spawnSync(settings.rex, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000 });
-}
-
 function parseJson(text) {
   try {
     return JSON.parse(text);
   } catch {
     return null;
   }
-}
-
-// Call a server method. null when the call fails.
-function apiSync(method, params) {
-  const r = rexSync(["api", "call", method, JSON.stringify(params)]);
-  return r.status === 0 ? parseJson(r.stdout) : null;
 }
 
 // All blocks of the layers of a tab.
@@ -1283,6 +1273,10 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 //                       zoomed_block_id, blocks: [{ block_id, label, layer,
 //                       rect, terminal, host_id, and for a terminal cwd, pid,
 //                       agent, agent_pid, title, columns }] }] }] }
+//   open(beside, pane)  goes to the list when it runs, or else opens it as
+//                       `pane` ({ command, cwd, env }) at the right edge of
+//                       the tab of the pane `beside` (or of the pane you
+//                       are in) and closes the husks; → "" or why not
 //   off                 why the Rex features are off, or ""
 //   tabRepos            in demo mode, the made-up repositories of every tab
 //
@@ -1323,22 +1317,23 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     };
   }
 
+  // Where the list goes: after the pane `anchor`, at the width you gave it,
+  // as a share of the columns of that pane. Following and --open both place
+  // the list here, so it does not jump on the first tab switch.
+  async function placeAfter(sessionId, anchor) {
+    const size = await bridge.blockCall(TERMINAL, "size", { session_id: sessionId, block_id: anchor }).catch(() => null);
+    const ratio = splitRatio(Number(store.recall("width", 0)) || 0, size?.columns);
+    return { direction: "horizontal", side: "after", ratio: Number(ratio.toFixed(3)) };
+  }
+
   // Move the list to the right edge of the tab `target`. Then give the focus
   // to the pane that had it in that tab: when the list had the focus, the
   // move takes the focus with the list.
   async function moveInto(sessionId, mine, target) {
     const anchor = rightEdge(target, ownPane);
     if (!anchor) return;
-    const size = await bridge.blockCall(TERMINAL, "size", { session_id: sessionId, block_id: anchor }).catch(() => null);
-    const ratio = splitRatio(Number(store.recall("width", 0)) || 0, size?.columns);
-    await call("session.move_block", {
-      session_id: sessionId,
-      block_id: ownPane,
-      anchor_block_id: anchor,
-      direction: "horizontal",
-      side: "after",
-      ratio: Number(ratio.toFixed(3)),
-    });
+    const place = await placeAfter(sessionId, anchor);
+    await call("session.move_block", { session_id: sessionId, block_id: ownPane, anchor_block_id: anchor, ...place });
     const back = target.focused_block_id;
     if (mine.focused_block_id === ownPane && back && back !== ownPane) {
       await call("session.focus_block", { session_id: sessionId, block_id: back });
@@ -1445,6 +1440,72 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     if (size?.columns && listOf(size.desired).length) store.remember("width", size.columns);
   }
 
+  // Open the list beside the pane `beside`, in a new pane: `pane` gives its
+  // command, folder and environment. → "" when it opened, else why not.
+  async function open(beside, pane) {
+    const views = await viewsOf(listOf((await call("session.list", {}))?.sessions));
+    // Asked from no pane: the pane you are in, in the first session.
+    if (!beside) {
+      const first = views[0];
+      beside = listOf(first?.windows).find((tab) => tab.window_id === first.active_window_id)?.focused_block_id || "";
+    }
+    const at = views.flatMap((view) => listOf(view.windows).map((tab) => ({ view, tab }))).find(({ tab }) => blocksOf(tab).includes(beside));
+    if (!at) return "cannot find a Rex pane to open the list beside";
+    const sessionId = at.view.session_id;
+    const { live, husks } = await listsIn(at.view);
+    if (live) {
+      // The list runs already: go to it. Its tab becomes the active tab.
+      try {
+        await call("session.focus_block", { session_id: sessionId, block_id: live });
+      } catch (err) {
+        return `Rex did not go to the list: ${err.message}`;
+      }
+      return "";
+    }
+    const anchor = rightEdge(at.tab) || beside;
+    const place = await placeAfter(sessionId, anchor);
+    const layout = { block: { flavor: TERMINAL_FLAVOR, label: TITLE, options: pane } };
+    try {
+      await call("session.new_split", { session_id: sessionId, anchor_id: anchor, ...place, focus: true, layout });
+    } catch (err) {
+      return `Rex did not open the list: ${err.message}`;
+    }
+    // A list from before a restart goes, now that a live one runs.
+    for (const husk of husks) await call("block.close", { session_id: sessionId, block_id: husk }).catch(() => {});
+    return "";
+  }
+
+  // The panes of a session with the label of the list: the live list, if
+  // one runs, and the husks. After a restart of the Rex server, Rex brings
+  // back the pane of the list as a shell with the same label. Rex gives the
+  // script that node runs, so a pane that runs command-center.js is the list.
+  async function listsIn(view) {
+    const labelled = listOf(view.windows).flatMap((tab) => listOf(tab.layers).flatMap((l) => listOf(l.blocks))).filter((b) => b.label === TITLE);
+    const scripts = await Promise.all(
+      labelled.map((b) =>
+        bridge
+          .blockCall(TERMINAL, "process", { session_id: view.session_id, block_id: b.block_id })
+          .then((p) => p?.foreground?.script || "")
+          .catch(() => ""),
+      ),
+    );
+    const live = labelled.find((b, i) => /(^|[/\\])command-center\.js$/.test(scripts[i]))?.block_id || "";
+    return { live, husks: labelled.map((b) => b.block_id).filter((id) => id !== live) };
+  }
+
+  // The views of `sessions`, without those that Rex cannot read.
+  async function viewsOf(sessions) {
+    const views = await Promise.all(
+      sessions.map((s) =>
+        call("session.view", { session_id: s.session_id }).then(
+          (view) => ({ ...view, session_id: s.session_id }),
+          () => null,
+        ),
+      ),
+    );
+    return views.filter(Boolean);
+  }
+
   // Every session, tab and pane. Each pane takes four calls, so the calls go
   // out together: Rex answers each in some milliseconds.
   async function snapshot() {
@@ -1502,6 +1563,7 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     noteWidth: safely(noteWidth, undefined),
     // When Rex cannot be asked, the list is as it is outside Rex.
     snapshot: safely(snapshot, { sessions: [] }),
+    open: (beside, pane) => open(beside, pane).catch((err) => `cannot reach Rex: ${err.message}`),
   };
 }
 
@@ -2642,96 +2704,34 @@ function runPane() {
 // --open: open the list, or focus it if it is open
 // ---------------------------------------------------------------------------
 
-// The command line of a process, or "" when it is not known.
-function commandOf(pid) {
-  if (!pid) return "";
-  const r = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
-  return r.status === 0 ? r.stdout.trim() : "";
-}
-
-// The blocks of a session with the label of the list: the live list, if one
-// runs, and husks. After a restart of the Rex server, Rex brings back the
-// pane of the list as a shell with the same label. That is a husk.
-function listBlocks(sessionId, view) {
-  let live = null;
-  const husks = [];
-  for (const w of view.windows || []) {
-    for (const layer of w.layers || []) {
-      for (const b of layer.blocks || []) {
-        if (b.label !== TITLE) continue;
-        const p = apiSync("block.method", { session_id: sessionId, block_id: b.block_id, method: "process", args: {} });
-        const pid = (p?.result || p)?.foreground?.pid;
-        if (!live && commandOf(pid).includes("command-center.js")) live = b.block_id;
-        else husks.push(b.block_id);
-      }
-    }
+// The Rex port of --open, over a bridge that lives as long as the command:
+// no list runs yet to keep one. It has no pane of its own and does not
+// follow. → "" when the list opened or got the focus, else why not.
+async function openList(s, { store, pane, start = startBridge(s) }) {
+  const port = rexPort({ bridge: bridgeConnection({ start }), ownPane: "", store, follow: () => false });
+  await port.start();
+  try {
+    return await port.open(s.openBeside, pane);
+  } finally {
+    port.stop();
   }
-  return { live, husks };
-}
-
-function openPane() {
-  // The pane where you asked for the list. Outside Rex, the focused pane of
-  // the active tab of the first session.
-  let from = settings.openBeside;
-  if (!from) from = parseJson(rexSync(["window", "inspect", "--json"]).stdout)?.focused_block_id || "";
-  // A block ID also names its session. Without -s, rex looks only in the
-  // session of REX_BLOCK.
-  const info = from ? parseJson(rexSync(["block", "inspect", from, "-s", from, "--json"]).stdout) : null;
-  const sessionId = info?.session_id;
-  const windowId = info?.block?.window_id;
-  if (!sessionId || !windowId) {
-    process.stderr.write("command-center: cannot find a Rex pane to open the list beside\n");
-    return 1;
-  }
-  const view = apiSync("session.view", { session_id: sessionId });
-  if (!view) {
-    process.stderr.write(`command-center: cannot read session ${sessionId}\n`);
-    return 1;
-  }
-
-  const { live, husks } = listBlocks(sessionId, view);
-  if (live) {
-    // The list runs already: go to it. Its tab becomes the active tab.
-    return apiSync("session.focus_block", { session_id: sessionId, block_id: live }) ? 0 : 1;
-  }
-
-  const window = view.windows.find((w) => w.window_id === windowId);
-  const anchor = rightEdge(window) || from;
-  const size = parseJson(rexSync(["block", "call", "-s", anchor, "-b", anchor, "size", "{}"]).stdout);
-  // The width that you gave the list, in columns, if the store knows it.
-  const ratio = splitRatio(Number(store.recall("width", 0)) || 0, size?.columns);
-  const opened = apiSync("session.new_split", {
-    session_id: sessionId,
-    anchor_id: anchor,
-    direction: "horizontal",
-    side: "after",
-    ratio: Number(ratio.toFixed(3)),
-    focus: true,
-    layout: {
-      block: {
-        flavor: TERMINAL_FLAVOR,
-        label: TITLE,
-        options: {
-          // The full path of node: the PATH of the Rex server can be short.
-          command: [process.execPath, __filename],
-          cwd: settings.home,
-          // The new pane does not get the environment of this command.
-          env: settings.paneEnv,
-        },
-      },
-    },
-  });
-  if (!opened) {
-    process.stderr.write("command-center: Rex did not open the list\n");
-    return 1;
-  }
-  // A list from before a restart goes, now that a live one runs.
-  for (const husk of husks) apiSync("block.close", { session_id: sessionId, block_id: husk });
-  return 0;
 }
 
 async function main() {
-  if (settings.mode === "open") process.exit(openPane());
+  if (settings.mode === "open") {
+    const why = await openList(settings, {
+      store,
+      pane: {
+        // The full path of node: the PATH of the Rex server can be short.
+        command: [process.execPath, __filename],
+        cwd: settings.home,
+        // The new pane does not get the environment of this command.
+        env: settings.paneEnv,
+      },
+    });
+    if (why) process.stderr.write(`command-center: ${why}\n`);
+    process.exit(why ? 1 : 0);
+  }
   if (settings.mode === "once" || !process.stdin.isTTY || !process.stdout.isTTY) {
     process.exit(await printOnce(loadConfig()));
   }
@@ -2776,6 +2776,7 @@ if (require.main === module) {
     rexPort,
     noRex,
     rexFor,
+    openList,
     panesOf,
     tabFor,
     prOfTab,

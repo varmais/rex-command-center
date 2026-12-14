@@ -1621,6 +1621,125 @@ test("the snapshot leaves out a session it cannot read, and the fields of a call
   assert.deepEqual([a.block_id, a.cwd, a.pid, a.agent, a.columns], ["a", "", undefined, "", 80]);
 });
 
+// --open, through the port. No list runs yet. Session s1 has w1 with a, and
+// w2, the active tab, with b on the left and c over d on the right. Session
+// s2 has w9 with z.
+function openLayout() {
+  return {
+    s1: {
+      active_window_id: "w2",
+      windows: [tabOf("w1", [["a", 0, 0, 1, 1]]), tabOf("w2", [["b", 0, 0, 0.5, 1], ["c", 0.5, 0, 0.5, 0.5], ["d", 0.5, 0.5, 0.5, 0.5]], { focused_block_id: "d" })],
+    },
+    s2: { active_window_id: "w9", windows: [tabOf("w9", [["z", 0, 0, 1, 1]])] },
+  };
+}
+
+// The pane that --open asks for: its command, folder and environment.
+const LIST_PANE = { command: ["/usr/bin/node", "/cc/command-center.js"], cwd: "/home/ann", env: { COMMAND_CENTER_DEMO: "0" } };
+
+// What --open sends to open the list beside `anchor`.
+const newSplit = (session_id, anchor_id, ratio) => [
+  "session.new_split",
+  {
+    session_id,
+    anchor_id,
+    direction: "horizontal",
+    side: "after",
+    ratio,
+    focus: true,
+    layout: { block: { flavor: "com.superlogical.terminal.shell", label: "Command Center", options: LIST_PANE } },
+  },
+];
+
+test("open puts the list at the right edge of the tab of the pane you asked from, at its width or the default one", async () => {
+  const bridge = memoryBridge({ sessions: openLayout(), sizes: { c: { columns: 160, desired: [{}] } } });
+  // You asked from b: c is the top pane at the right edge of its tab.
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [newSplit("s1", "c", 0.75)]);
+  // A width that nobody gave yet.
+  const fresh = memoryBridge({ sessions: openLayout(), sizes: { a: { columns: 160, desired: [{}] } } });
+  assert.equal(await portOf(fresh, { store: memoryStore() }).open("a", LIST_PANE), "");
+  assert.deepEqual(fresh.changes, [newSplit("s1", "a", 0.62)]);
+});
+
+test("open without a pane to open beside uses the focused pane of the active tab of the first session", async () => {
+  const sizes = { c: { columns: 160, desired: [{}] } };
+  const bridge = memoryBridge({ sessions: openLayout(), sizes });
+  // d has the focus in w2, the active tab of s1. The list goes at the right edge of w2.
+  assert.equal(await portOf(bridge).open("", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [newSplit("s1", "c", 0.75)]);
+  // A session that Rex cannot read does not hide the pane in another one.
+  const second = memoryBridge({ sessions: openLayout(), fails: (name, p) => name === "session.view" && p.session_id === "s1" });
+  assert.equal(await portOf(second).open("z", LIST_PANE), "");
+  // z has 80 columns, and the list keeps its 40.
+  assert.deepEqual(second.changes, [newSplit("s2", "z", 0.5)]);
+});
+
+// A pane with the label of the list. Its program tells a live list from a
+// husk: Rex gives the script that node runs, never the full command line.
+const LIST = { label: "Command Center" };
+const liveList = { process: { foreground: { pid: 50, name: "node", argv0: "/usr/bin/node", script: "/home/ann/rex-command-center/command-center.js", cwd: "/home/ann" } } };
+const husk = { process: { foreground: { pid: 60, name: "zsh", argv0: "-zsh", cwd: "/home/ann" } } };
+
+test("open goes to the list when one runs in the session, and opens no second one", async () => {
+  const sessions = openLayout();
+  sessions.s1.windows[0] = tabOf("w1", [["a", 0, 0, 0.5, 1], ["cc", 0.5, 0, 0.5, 1, LIST]]);
+  // A husk in the tab you are in does not count as the list.
+  sessions.s1.windows[1] = tabOf("w2", [["b", 0, 0, 0.5, 1], ["h", 0.5, 0, 0.5, 1, LIST]]);
+  const bridge = memoryBridge({ sessions, panes: { cc: liveList, h: husk } });
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  // Its tab becomes the active tab.
+  assert.deepEqual(bridge.changes, [["session.focus_block", { session_id: "s1", block_id: "cc" }]]);
+});
+
+test("open closes the husks once the new list runs, and keeps them when Rex did not open it", async () => {
+  const withHusks = () => {
+    const sessions = openLayout();
+    sessions.s1.windows[0] = tabOf("w1", [["a", 0, 0, 0.5, 1], ["h1", 0.5, 0, 0.5, 1, LIST]]);
+    sessions.s1.windows.push(tabOf("w3", [["h2", 0, 0, 1, 1, LIST]]));
+    return sessions;
+  };
+  const sizes = { c: { columns: 160, desired: [{}] } };
+  const bridge = memoryBridge({ sessions: withHusks(), sizes, panes: { h1: husk, h2: husk } });
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [
+    newSplit("s1", "c", 0.75),
+    ["block.close", { session_id: "s1", block_id: "h1" }],
+    ["block.close", { session_id: "s1", block_id: "h2" }],
+  ]);
+  // Without a new list, a husk is all you have of it.
+  const refused = memoryBridge({ sessions: withHusks(), sizes, panes: { h1: husk, h2: husk }, fails: (name) => name === "session.new_split" });
+  assert.equal(await portOf(refused).open("b", LIST_PANE), "Rex did not open the list: session.new_split failed");
+  assert.deepEqual(refused.changes, [newSplit("s1", "c", 0.75)]);
+});
+
+test("open fails cleanly, and says why, when it finds no pane or session, or Rex does not answer", async () => {
+  const cases = [
+    // [what, bridge, the pane you asked from, why]
+    ["a pane that is gone", memoryBridge({ sessions: openLayout() }), "gone", "cannot find a Rex pane to open the list beside"],
+    ["no session", memoryBridge({ sessions: {} }), "", "cannot find a Rex pane to open the list beside"],
+    ["Rex does not answer", memoryBridge({ fails: () => true }), "b", "cannot reach Rex: session.list failed"],
+    [
+      "Rex does not go to the list",
+      (() => {
+        const sessions = openLayout();
+        sessions.s1.windows[0] = tabOf("w1", [["cc", 0, 0, 1, 1, LIST]]);
+        return memoryBridge({ sessions, panes: { cc: liveList }, fails: (name) => name === "session.focus_block" });
+      })(),
+      "b",
+      "Rex did not go to the list: session.focus_block failed",
+    ],
+  ];
+  for (const [what, bridge, beside, why] of cases) {
+    assert.equal(await portOf(bridge).open(beside, LIST_PANE), why, what);
+    assert.deepEqual(
+      bridge.changes.filter(([name]) => name !== "session.focus_block"),
+      [],
+      what,
+    );
+  }
+});
+
 test("when Rex fails every call, the port does nothing, throws nothing, and still selects the PR of a tab", async () => {
   const bridge = memoryBridge({ fails: () => true });
   const store = memoryStore();
@@ -1707,6 +1826,37 @@ test("demo mode and a list outside Rex get no-Rex, and start no bridge; a list i
   await inRex.start();
   assert.equal(started.length, 1);
   assert.equal(inRex.off, "no nc here");
+});
+
+// A `start` whose peer answers each request from the in-memory bridge `rex`.
+function peerOf(rex) {
+  return peerBridge((req, peer) => {
+    const asked = req.block ? rex.blockCall(req.block, req.method, req.params) : rex.call(req.method, req.params);
+    asked.then(
+      (result) => peer.send({ id: req.id, result }),
+      (err) => peer.send({ id: req.id, error: err.message }),
+    );
+  });
+}
+
+test("--open runs through a bridge of its own, which it closes when it is done", async () => {
+  const rex = memoryBridge({ sessions: openLayout(), sizes: { c: { columns: 160, desired: [{}] } } });
+  const { start, peers } = peerOf(rex);
+  const s = cc.settingsOf({ ...home, REX_BLOCK: "b" }, ["--open"]);
+  const why = await cc.openList(s, { store: memoryStore({ width: 40 }), pane: LIST_PANE, start });
+  assert.equal(why, "");
+  assert.deepEqual(rex.changes, [newSplit("s1", "c", 0.75)]);
+  assert.equal(peers.length, 1);
+  // The bridge and its socket are gone.
+  await until(() => peers[0].socket.destroyed, "the bridge to close");
+  assert.equal(fs.existsSync(peers[0].sock), false);
+});
+
+test("--open fails, and says why, when the bridge cannot run", async () => {
+  const start = () => ({ stop() {}, exited: Promise.resolve({ fail: "cannot run nc: no such file" }) });
+  const s = cc.settingsOf({ ...home, REX_BLOCK: "b" }, ["--open"]);
+  const why = await cc.openList(s, { store: memoryStore(), pane: LIST_PANE, start });
+  assert.equal(why, "cannot reach Rex: cannot run nc: no such file");
 });
 
 test("open does not wait for a bridge that neither connects nor ends", async (t) => {
