@@ -103,10 +103,11 @@ test("prMarks: conflicts win over CI, and merged shows only its mark", () => {
   assert.deepEqual(cc.prMarks({ ...base, mergeable: "CONFLICTING" }).ci, "🔀");
   assert.deepEqual(cc.prMarks({ ...base, state: "MERGED" }), { review: "", ci: "🟣", comments: "" });
   assert.deepEqual(cc.prMarks({ ...base, review: "CHANGES_REQUESTED", ci: "", comments: 0 }), {
-    review: "",
+    review: "✋",
     ci: "",
     comments: "",
   });
+  assert.equal(cc.prMarks({ ...base, review: "REVIEW_REQUIRED" }).review, "");
 });
 
 test("toPr reads a search node, and removes control characters from text", () => {
@@ -264,4 +265,162 @@ test("groupByRepo keeps the order of the search", () => {
       ["b/y", [2]],
     ],
   );
+});
+
+test("makeConfig reads review_query and merge_method", () => {
+  assert.equal(cc.makeConfig({}).review_query, "is:pr is:open review-requested:@me archived:false");
+  assert.equal(cc.makeConfig({ review_query: "" }).review_query, "");
+  assert.equal(cc.makeConfig({ review_query: 3 }).review_query, "is:pr is:open review-requested:@me archived:false");
+  assert.equal(cc.makeConfig({}).merge_method, "squash");
+  assert.equal(cc.makeConfig({ merge_method: "rebase" }).merge_method, "rebase");
+  assert.equal(cc.makeConfig({ merge_method: "--admin" }).merge_method, "squash");
+});
+
+test("reviewQuery has the excluded repos and drafts of query, and is empty when off", () => {
+  const cfg = cc.makeConfig({ exclude_repos: ["acme/web"], show_drafts: false });
+  assert.equal(
+    cc.reviewQuery(cfg),
+    "is:pr is:open review-requested:@me archived:false -repo:acme/web draft:false sort:updated-desc",
+  );
+  assert.equal(cc.reviewQuery(cc.makeConfig({ review_query: "" })), "");
+});
+
+test("combinePrs puts review requests first, once, and marks PRs by other people", () => {
+  const node = (number, updatedAt, author) => ({
+    number,
+    url: `https://github.com/acme/web/pull/${number}`,
+    title: `PR ${number}`,
+    state: "OPEN",
+    updatedAt,
+    author: author === null ? null : { login: author },
+    repository: { nameWithOwner: "acme/web" },
+  });
+  const data = {
+    viewer: { login: "Me" },
+    open: { nodes: [node(1, "2026-12-10T12:00:00Z", "me"), node(2, "2026-12-10T09:00:00Z", "ann")] },
+    review: { nodes: [node(3, "2026-12-01T10:00:00Z", "bob"), node(2, "2026-12-10T09:00:00Z", "ann"), node(4, "2026-12-09T10:00:00Z", null)] },
+  };
+  const prs = cc.combinePrs(data, cc.makeConfig({}));
+  assert.deepEqual(
+    prs.map((p) => [p.number, p.section, p.author, p.byOther]),
+    [
+      [2, "review", "ann", true],
+      [4, "review", "ghost", true],
+      [3, "review", "bob", true],
+      [1, "mine", "me", false],
+    ],
+  );
+  // Without a viewer, no PR counts as someone else's.
+  assert.equal(cc.combinePrs({ open: data.open }, cc.makeConfig({}))[1].byOther, false);
+});
+
+test("hiddenCount adds up what each search left out", () => {
+  const nodes = (n) => Array.from({ length: n }, () => ({}));
+  assert.equal(cc.hiddenCount({ open: { issueCount: 73, nodes: nodes(50) }, review: { issueCount: 2, nodes: nodes(2) } }), 23);
+  assert.equal(cc.hiddenCount({ open: { issueCount: 3, nodes: nodes(3) }, merged: { issueCount: 60, nodes: nodes(50) } }), 10);
+  assert.equal(cc.hiddenCount(undefined), 0);
+});
+
+test("toPr reads the details of a PR", () => {
+  const pr = cc.toPr(
+    {
+      number: 9,
+      title: "feat: x",
+      url: "https://github.com/acme/web/pull/9",
+      state: "OPEN",
+      author: { login: "ann" },
+      baseRefName: "main",
+      additions: 12,
+      deletions: 3,
+      changedFiles: 2,
+      labels: { nodes: [{ name: "bug" }, { name: "ui\x1b[31m" }] },
+      mergeStateStatus: "BEHIND",
+      repository: { nameWithOwner: "acme/web" },
+      reviewThreads: { totalCount: 140, nodes: [{ isResolved: false }] },
+    },
+    "review",
+  );
+  assert.equal(pr.section, "review");
+  assert.equal(pr.author, "ann");
+  assert.equal(pr.base, "main");
+  assert.deepEqual([pr.additions, pr.deletions, pr.files], [12, 3, 2]);
+  assert.deepEqual(pr.labels, ["bug", "ui [31m"]);
+  assert.equal(pr.mergeState, "BEHIND");
+  assert.equal(pr.moreComments, true);
+});
+
+test("buildLines heads the sections only when review requests exist", () => {
+  const mine = [{ section: "mine", repo: "a/x", prs: [{ number: 1 }, { number: 2 }] }];
+  assert.deepEqual(
+    cc.buildLines(mine).map((l) => l.kind),
+    ["repo", "pr", "pr"],
+  );
+  const both = [{ section: "review", repo: "b/y", prs: [{ number: 3 }] }, ...mine, { section: "mine", repo: "c/z", prs: [{ number: 4 }] }];
+  const lines = cc.buildLines(both);
+  assert.deepEqual(
+    lines.map((l) => (l.kind === "section" ? `${l.title} ${l.count}` : l.kind)),
+    ["Review requested 1", "repo", "pr", "gap", "Your pull requests 3", "repo", "pr", "pr", "gap", "repo", "pr"],
+  );
+  assert.deepEqual(
+    lines.filter((l) => l.kind === "pr").map((l) => [l.pr.number, l.index]),
+    [
+      [3, 0],
+      [1, 1],
+      [2, 2],
+      [4, 3],
+    ],
+  );
+});
+
+test("groupByRepo keeps a repo in two sections apart", () => {
+  const groups = cc.groupByRepo([
+    { section: "review", repo: "a/x", number: 1 },
+    { section: "mine", repo: "a/x", number: 2 },
+  ]);
+  assert.deepEqual(
+    groups.map((g) => [g.section, g.repo, g.prs.length]),
+    [
+      ["review", "a/x", 1],
+      ["mine", "a/x", 1],
+    ],
+  );
+});
+
+test("detailLine says branch, size, author, review, merge state and labels", () => {
+  const pr = {
+    state: "OPEN",
+    branch: "fix/login",
+    base: "main",
+    additions: 120,
+    deletions: 30,
+    files: 4,
+    author: "ann",
+    review: "REVIEW_REQUIRED",
+    mergeState: "BEHIND",
+    comments: 2,
+    moreComments: false,
+    labels: ["bug", "ui"],
+  };
+  assert.equal(
+    cc.detailLine(pr),
+    "fix/login → main · +120 −30 · 4 files · @ann · review required · behind main · 2 unresolved threads · bug, ui",
+  );
+  assert.equal(
+    cc.detailLine({ ...pr, review: "", mergeState: "CLEAN", comments: 1, moreComments: true, labels: [], files: 1 }),
+    "fix/login → main · +120 −30 · 1 file · @ann · ready to merge · at least 1 unresolved threads",
+  );
+  assert.equal(cc.detailLine({ ...pr, state: "MERGED", labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · merged");
+  assert.equal(cc.detailLine({ ...pr, draft: true, labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · draft");
+  assert.equal(cc.detailLine(null), "");
+});
+
+test("merge and approve refuse what GitHub would refuse", () => {
+  const pr = { number: 5, state: "OPEN", draft: false, mergeable: "MERGEABLE", byOther: true };
+  assert.equal(cc.mergeRefusal(pr), "");
+  assert.match(cc.mergeRefusal({ ...pr, draft: true }), /draft/);
+  assert.match(cc.mergeRefusal({ ...pr, mergeable: "CONFLICTING" }), /conflicts/);
+  assert.match(cc.mergeRefusal({ ...pr, state: "MERGED" }), /is merged/);
+  assert.equal(cc.approveRefusal(pr), "");
+  assert.match(cc.approveRefusal({ ...pr, byOther: false }), /your own PR/);
+  assert.match(cc.approveRefusal({ ...pr, state: "CLOSED" }), /is closed/);
 });

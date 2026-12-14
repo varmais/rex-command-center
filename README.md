@@ -1,6 +1,6 @@
 # rex-command-center
 
-> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is your open pull requests and the pull requests that merged in the last three hours, with marks for CI, merge conflicts, reviews and open review threads.
+> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is the pull requests that wait for your review, your open pull requests and the pull requests that merged in the last three hours, with marks for CI, merge conflicts, reviews and open review threads. You can merge and approve from the list.
 
 ![The Command Center pane lists thirteen pull requests from four repositories. Each pull request has marks for its checks, its review state, its merge conflicts and its open review threads. One pull request is merged.](docs/screenshot.png)
 
@@ -71,6 +71,8 @@ These keys work in the list:
 | `PgUp` `PgDn`, `g` `G` | Move one page, to the top, or to the bottom. |
 | `⏎`, `o` | Open the selected PR in your browser. |
 | `r` | Refresh now. |
+| `m` | Merge the selected PR, with the method of `merge_method`. The list asks first. |
+| `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `q`, `Esc` | Close the list. Rex closes its pane. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
@@ -137,15 +139,44 @@ These rules find the tab of a PR:
 A click goes to a tab in another session only through the Rex app that shows
 the list. If no Rex app shows the list, a click does not change other sessions.
 
+## Merge and approve
+
+`m` merges the selected PR and `a` approves it, through `gh`, as you. Each
+asks first, in the line at the bottom of the list:
+
+```text
+ Merge #479 of acme/api-server (squash)? y merges, any other key cancels
+```
+
+Only `y` does it. Any other key, `Esc` too, cancels and leaves the list open.
+The list does not ask when it already knows the answer: a draft, a PR with
+merge conflicts, and your own PR for `a`. GitHub decides the rest. If a
+required review or check is missing, `gh` fails and the bottom line shows
+why. After a merge or an approval, the list refreshes.
+
+## The selected PR
+
+The line above the key hints tells you more about the selected PR:
+
+```text
+ fix/login → main · +120 −30 · 4 files · @maija · review required · behind main · 2 unresolved threads · bug, ui
+```
+
+That is its branch and base, the size of the change, the author, the review
+decision, what GitHub says about the merge (`ready to merge`, `behind main`,
+`blocked`, `merge conflicts`), the review threads that nobody resolved, and
+its labels.
+
 ## The marks
 
-The marks are the same as the marks of `rex-github-tabs`. Each kind of mark
+The marks are the same as the marks of `rex-github-tabs`, and ✋ is new. Each kind of mark
 has its own column, so the marks align down the list. The list does not show a
 column that no PR uses.
 
 | Mark | Meaning |
 | --- | --- |
 | 📝 | The PR is approved. |
+| ✋ | A reviewer requested changes. |
 | ✅ | All checks passed. |
 | ❌ | A check failed, also when other checks still run. |
 | 🟡 | Checks still run. |
@@ -160,7 +191,12 @@ A merged PR stays in the list for three hours. So the tab that worked on the
 PR still finds it in the list after the merge. Set `merged_hours = 0` to list
 only open PRs.
 
-The list puts the PRs in groups by repository. The repository with the most
+The PRs that wait for your review come first, under **Review requested**,
+with the author of each PR beside its age. Your PRs follow, under **Your
+pull requests**. Without review requests, the list has no section headings.
+Set `review_query = ""` to turn the section off.
+
+In each section, the list puts the PRs in groups by repository. The repository with the most
 recently updated PR is first. In each group, the newest PR is first.
 
 ## Configuration
@@ -180,6 +216,8 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `merged_hours` | `3` | Also show the PRs that merged in the last this many hours (🟣). `0` shows only open PRs. |
 | `refresh_seconds` | `120` | How often the list refreshes by itself. The minimum is 30. |
 | `follow` | `true` | Move the list to the tab you go to. `false` keeps it in its tab. |
+| `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
+| `merge_method` | `"squash"` | How `m` merges: `"squash"`, `"merge"` or `"rebase"`. |
 
 `query` takes anything that the GitHub search box takes:
 
@@ -214,10 +252,13 @@ its path.
 ## How it works
 
 - **One GitHub call for each refresh.** One GraphQL request through
-  `gh api graphql` does two searches: the open PRs, and the PRs that merged
-  recently. It gets all PRs with their checks, review decision, mergeability
-  and review threads. The list shows the first 50 PRs of each search. For
-  each PR, it counts up to 100 checks and 100 review threads.
+  `gh api graphql` does three searches: the PRs that wait for your review,
+  your open PRs, and the PRs that merged recently. It gets all PRs with
+  their checks, review decision, mergeability, size, labels and review
+  threads. The list shows the first 50 PRs of each search. When a search
+  finds more, the header says how many more, for example
+  `Pull requests 50 +23 more`. For each PR, it counts up to 100 checks and
+  100 review threads.
 - **Offline or logged out.** The list keeps the last PRs that it got, and
   shows the error in its header.
 - **One Rex call for all panes.** [`lib/snapshot.lua`](lib/snapshot.lua) runs
