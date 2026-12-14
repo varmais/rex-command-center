@@ -1,0 +1,40 @@
+# Command Center
+
+A Rex pane that lists your GitHub pull requests and keeps itself beside your work as you move between tabs.
+
+## Rex
+
+**Tab**:
+A Rex window: one of the tabs of a session.
+_Avoid_: window (except when naming the Rex API)
+
+**Pane**:
+A Rex block that shows a terminal.
+_Avoid_: block (except when naming the Rex API), split
+
+**Live list**:
+The pane that runs the list now.
+
+**Husk**:
+A pane with the list's label that Rex brought back as a shell after a restart; it runs no list.
+_Avoid_: dead list, stale pane
+
+**Following**:
+The list moving to the right edge of the tab you go to, at the width you gave it.
+
+**Bridge**:
+The Rex script that the list keeps running: it passes Rex events to the list and Rex calls from it, and decides nothing.
+_Avoid_: follower, follow script
+
+**Rex port**:
+Everything the list knows about Rex (placement, following, its own session, showing a tab, opening the list) behind one interface; reached through the bridge or no-Rex.
+_Avoid_: Rex client, Rex API
+
+**No-Rex**:
+What answers for the Rex port when there is no bridge, in demo mode or outside Rex: no tabs, no following, no width.
+_Avoid_: offline mode
+
+## The list
+
+**Scope**:
+Whether the list shows all PRs or only those of the repositories of the tab you are in.
