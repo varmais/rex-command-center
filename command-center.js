@@ -2785,7 +2785,7 @@ function pickerLines(w, height, s) {
 function pickerKey(key, s) {
   const p = s.picker;
   const page = Math.max(1, listHeight(s) - 2);
-  const wheel = typeof key === "object" && key.press && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+  const wheel = wheelOf(key);
   if (typeof key === "object" && !wheel) return;
   const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page, home: -Infinity, g: -Infinity, end: Infinity, G: Infinity }[wheel || key];
   if (step) {
@@ -3334,6 +3334,11 @@ function onMouse({ button, row, press }, s = ui) {
   else s.view.click(s.items[line.index]);
 }
 
+// "up" or "down" for a turn of the mouse wheel, else "".
+function wheelOf(key) {
+  return typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+}
+
 // A text field on the bottom line: `change(text)` hears each edit. It takes
 // every key while it is open, so `q`, `j` or `i` type themselves.
 function openField(s, { prompt, hint, text = "", change }) {
@@ -3368,7 +3373,7 @@ function fieldKey(key, s) {
 // not the list.
 function helpKey(key, s = ui) {
   const page = Math.max(1, listHeight(s) - 1);
-  const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+  const wheel = wheelOf(key);
   if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
   const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
   if (step) {
