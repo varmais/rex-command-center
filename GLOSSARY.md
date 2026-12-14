@@ -45,3 +45,7 @@ What the list shows and how its keys act on it: its header, rows, details, hint,
 **Issues view**:
 The open issues of the repositories of the tab you are in, read-only, grouped by repository.
 _Avoid_: issue list (for the view)
+
+**Issue filter**:
+The `/` search and the labels of `l` that narrow the issues view to the issues that match both. Each set of tab repositories has its own, kept while the list runs and not saved.
+_Avoid_: query (that is the PR search of the config)

@@ -81,6 +81,7 @@ These keys work in the list:
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
 | `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
 | `/` | In the issues list: [search](#search-the-issues) the titles and numbers of the issues. |
+| `l` | In the issues list: [filter by labels](#filter-by-labels). |
 | `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
 | `q`, `Esc` | Close the list. Rex closes its pane. In the issues list, `Esc` first clears the search, if there is one. |
 
@@ -254,6 +255,33 @@ stays on its issue while the issue still matches, and otherwise goes to the
 first match. When no issue matches, the list says so. Each tab's repos keep
 their own search while the list runs, so a tab you come back to shows the
 search you left it with. The search is not saved.
+
+### Filter by labels
+
+`l` opens a picker over the list, the way the help opens, with the labels of
+the tab's repos and how many of the loaded issues have each:
+
+```text
+ LABELS
+  [x] bug   3
+  [ ] docs  1
+  [x] ui    2
+```
+
+`↑` `↓` or `k` `j` move, space turns a label on or off, `⏎` applies, and
+`Esc` closes the picker and leaves the filter as it was. While it is open,
+every key goes to it. With several labels on, an issue must have all of
+them, as GitHub's `label:bug label:ui` does. The header shows the labels,
+before the search when there is one:
+
+```text
+ Issues 2 · acme/api-server · bug, ui · "login"                updated 12:03
+```
+
+When no issue has the labels, the list says so, and `l` changes them. Each
+tab's repos keep their own labels while the list runs, as they keep their
+search, and the labels are not saved. When the issues load, the filter drops
+a label that the repos no longer have.
 
 ## Merge and approve
 
