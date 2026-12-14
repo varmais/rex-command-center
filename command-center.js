@@ -1868,7 +1868,7 @@ async function prOfTab(windowId) {
   const snap = await rex.snapshot();
   const id = windowId || (await ownSessionIn(snap))?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
-  const prs = ordered();
+  const prs = ui.items;
   const selected = prs[ui.selected];
   if (looks.some((l) => worksOn(l, selected))) return selected;
   const rank = (l) => (l.pane.focused ? 0 : l.pane.agent ? 1 : 2);
@@ -1917,12 +1917,43 @@ function noteWidth() {
 
 // ---------------------------------------------------------------------------
 // The pane
+//
+// The pane draws and answers keys through its current view (ui.view). The
+// pane keeps what every view shares: the selection, scrolling, the question
+// or message on the bottom line, the help panel, refreshing on a timer, and
+// following you between tabs. A view is an object with these parts, each
+// given the pane state `s`:
+//
+//   header(s)            { title, count, note } for the top line
+//   rows(lines, s, w)    the visible lines of the list, styled, `w` wide
+//   empty(s, w)          the lines in place of the list when it has none
+//   detail(item)         the details of the selected item ("" for none)
+//   hint(s)              the keys on the bottom line
+//   help(s)              { keys, mouse, tables } for the help panel: its own
+//                        keys and mouse actions, and tables of [title, rows]
+//   keys                 { key: (s) => … } for the keys the pane leaves to it
+//   open(item)           ⏎, o and a double-click
+//   click(item)          a click on an item, after it is selected
+//   start(s)             when the pane starts, before the first load
+//   load(s)              fetch the view's data into `s`; rejects on failure
+//   ready(s)             after the first load that worked
+//   tab(s, windowId)     you went to another tab
+//   layout(s, now)       { items, lines, selected, selectedUrl,
+//                        nextExpiryAt }: the items in the order of the
+//                        list, the lines that show them (a line with an
+//                        `index` shows items[index]), the selection, and
+//                        when an item leaves the list (0 for never)
+//
+// Items have a `url`, which keeps the selection on its item.
 // ---------------------------------------------------------------------------
 
 const ui = {
   cfg: DEFAULTS,
+  // The current view: what the pane shows and how its keys answer.
+  view: null,
+  // The PR view's data: the PRs of the searches, and how many they found
+  // beyond the 50 of each search.
   prs: [],
-  // How many PRs the searches found beyond the 50 of each search.
   hidden: 0,
   // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
@@ -1932,7 +1963,8 @@ const ui = {
   // A refresh was asked for while one ran: run another when it ends, so
   // the list shows what a merge changed.
   refreshAgain: false,
-  // "all", or "repo": only the PRs of the repositories of the tab you are in.
+  // The PR view's scope: "all", or "repo": only the PRs of the repositories
+  // of the tab you are in.
   scope: "all",
   // The repositories of the tab you are in, in lower case. null until the
   // list has looked.
@@ -1940,7 +1972,9 @@ const ui = {
   // The help panel (`h`) is open, scrolled this many lines down.
   help: false,
   helpScroll: 0,
-  groups: [],
+  // The selectable items of the view, in the order of the list, and the
+  // lines that show them: a line with an `index` shows items[index].
+  items: [],
   lines: [],
   selected: 0,
   selectedUrl: "",
@@ -1952,30 +1986,98 @@ const ui = {
   flash: "",
   flashTimer: null,
   refreshTimer: null,
-  // Lays the list out again when the next merged PR leaves it.
+  // Lays the list out again when the next item (a merged PR) leaves it.
   expiryTimer: null,
 };
 
 // Resolves once the Rex port can tell where the list is: see runPane().
 let rexReady = Promise.resolve();
 
-// The PRs in the order of the list, which is the order of the selection.
-function ordered() {
-  return ui.groups.flatMap((g) => g.prs);
+// ---------------------------------------------------------------------------
+// The PR view
+//
+// What the pane shows of your pull requests, and the keys that act on them.
+// Each part takes the pane state `s`; "The pane" above says what a view is.
+// ---------------------------------------------------------------------------
+
+const prView = {
+  header(s) {
+    // Each search returns its first 50 PRs. Say so when it found more, so a
+    // short list is not read as all of your work.
+    const more = s.loaded && s.hidden ? ` +${s.hidden} more` : "";
+    return {
+      title: "Pull requests",
+      count: s.loaded ? ` ${s.items.length}${more}` : "",
+      note: scopeLabel(s.scope, s.tabRepos),
+    };
+  },
+  detail: detailLine,
+  keys: {
+    m: () => startAction("merge"),
+    M: () => startAction("admin"),
+    a: () => startAction("approve"),
+    f: () => toggleScope(),
+  },
+  open(pr) {
+    flash(`Opening #${pr.number} in your browser…`);
+    github.open(pr).catch((err) => flash(err.notSent ? err.message : `Could not open #${pr.number}: ${err.message}`));
+  },
+  click: (pr) => goToTab(pr),
+  // The scope you chose last time. In "repo" scope, look up the
+  // repositories of the tab once Rex can tell.
+  start(s) {
+    s.scope = store.recall("scope", "all") === "repo" ? "repo" : "all";
+    if (s.scope === "repo") rexReady.then(() => syncTabRepos());
+  },
+  async load(s) {
+    ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
+  },
+  // The list starts on the PR of the tab you are in.
+  ready() {
+    rexReady.then(() => selectTabPr());
+  },
+  // In "repo" scope, show the PRs of the new tab first, then select the PR
+  // of the tab.
+  async tab(s, windowId) {
+    if (s.scope === "repo") await syncTabRepos(windowId);
+    selectTabPr(windowId);
+  },
+  layout(s, now) {
+    const v = listView(s.prs, { cfg: s.cfg, scope: s.scope, tabRepos: s.tabRepos, now, selectedUrl: s.selectedUrl, selected: s.selected });
+    return { items: v.ordered, lines: v.lines, selected: v.selected, selectedUrl: v.selectedUrl, nextExpiryAt: v.nextExpiryAt };
+  },
+  hint: (s) => `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${s.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`,
+  rows: (lines, s, w) => bodyLines(lines, columns(s.items, w), w, s.selected),
+  empty(s, w) {
+    if (!s.loaded && !s.error) return [`  ${dim("Loading pull requests…")}`];
+    if (!s.loaded) return [`  ${red(fit(s.error, w - 2))}`, `  ${dim("r to retry")}`];
+    if (s.prs.length) return [`  No pull requests in ${fit(scopeLabel(s.scope, s.tabRepos), w - 21)}`, `  ${dim("f shows all")}`];
+    return [`  No pull requests match`, `  ${dim(fit(s.cfg.query, w - 2))}`];
+  },
+  help: (s) => ({
+    keys: PR_HELP_KEYS,
+    mouse: PR_HELP_MOUSE,
+    tables: [
+      ["Marks", helpMarks(s)],
+      ["Now", helpNow(s)],
+    ],
+  }),
+};
+
+ui.view = prView;
+
+function select(index, s = ui) {
+  const { items } = s;
+  if (!items.length) return;
+  s.selected = Math.max(0, Math.min(items.length - 1, index));
+  s.selectedUrl = items[s.selected].url;
 }
 
-function select(index) {
-  const prs = ordered();
-  if (!prs.length) return;
-  ui.selected = Math.max(0, Math.min(prs.length - 1, index));
-  ui.selectedUrl = prs[ui.selected].url;
-}
-
-function flash(message) {
-  ui.flash = message;
-  clearTimeout(ui.flashTimer);
-  ui.flashTimer = setTimeout(() => {
-    ui.flash = "";
+function flash(message, s = ui) {
+  s.flash = message;
+  clearTimeout(s.flashTimer);
+  s.flashTimer = setTimeout(() => {
+    s.flash = "";
     draw();
   }, 3000);
   draw();
@@ -1983,29 +2085,22 @@ function flash(message) {
 
 // Select the PR with `url`, if the list shows it.
 function selectUrl(url) {
-  const at = ordered().findIndex((pr) => pr.url === url);
+  const at = ui.items.findIndex((pr) => pr.url === url);
   if (at >= 0) select(at);
 }
 
-// Lay the list out again from ui.prs, the scope and the repositories of the
-// tab (see listView), and lay it out again when the next merged PR leaves.
-function relayout() {
+// Lay the list out again with the view's layout, and lay it out again when
+// the view says that an item leaves the list (a merged PR).
+function relayout(s = ui) {
   const now = Date.now();
-  const view = listView(ui.prs, {
-    cfg: ui.cfg,
-    scope: ui.scope,
-    tabRepos: ui.tabRepos,
-    now,
-    selectedUrl: ui.selectedUrl,
-    selected: ui.selected,
-  });
-  ({ groups: ui.groups, lines: ui.lines, selected: ui.selected, selectedUrl: ui.selectedUrl } = view);
-  clearTimeout(ui.expiryTimer);
-  if (view.nextExpiryAt) {
-    ui.expiryTimer = setTimeout(() => {
-      relayout();
+  const layout = s.view.layout(s, now);
+  ({ items: s.items, lines: s.lines, selected: s.selected, selectedUrl: s.selectedUrl } = layout);
+  clearTimeout(s.expiryTimer);
+  if (layout.nextExpiryAt) {
+    s.expiryTimer = setTimeout(() => {
+      relayout(s);
       draw();
-    }, view.nextExpiryAt - now + 50);
+    }, layout.nextExpiryAt - now + 50);
   }
 }
 
@@ -2021,7 +2116,7 @@ async function refresh() {
   ui.loading = true;
   draw();
   try {
-    ({ prs: ui.prs, hidden: ui.hidden } = await github.search(ui.cfg));
+    await ui.view.load(ui);
     ui.error = "";
     ui.loaded = true;
     ui.fetchedAt = Date.now();
@@ -2032,72 +2127,65 @@ async function refresh() {
   ui.loading = false;
   relayout();
   draw();
-  // The list starts on the PR of the tab you are in.
-  if (first && ui.loaded) rexReady.then(() => selectTabPr());
+  if (first && ui.loaded) ui.view.ready(ui);
   if (ui.refreshAgain) return refresh();
   ui.refreshTimer = setTimeout(refresh, ui.cfg.refresh_seconds * 1000);
 }
 
-function header(w) {
-  const title = "Pull requests";
-  // Each search returns its first 50 PRs. Say so when it found more, so a
-  // short list is not read as all of your work.
-  const more = ui.loaded && ui.hidden ? ` +${ui.hidden} more` : "";
-  const count = ui.loaded ? ` ${ordered().length}${more}` : "";
-  const scope = scopeLabel(ui.scope, ui.tabRepos);
-  const left = ` ${title}${count}${scope ? ` · ${scope}` : ""}`;
+// The top line: the view's title, count and note on the left, and on the
+// right whether the data is loading, failed or how old it is.
+function header(w, s = ui) {
+  const { title, count, note } = s.view.header(s);
+  const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
   let status = "";
   let paint = dim;
-  if (ui.loading) {
+  if (s.loading) {
     status = "refreshing…";
     paint = yellow;
-  } else if (ui.error) {
-    status = `⚠ ${ui.error}`;
+  } else if (s.error) {
+    status = `⚠ ${s.error}`;
     paint = red;
   } else if (rex.off) {
     // The list works without the bridge, but does not follow you or find
     // the tab of a PR. Say so, and why.
     status = `⚠ Rex features off: ${rex.off}`;
     paint = yellow;
-  } else if (ui.fetchedAt) {
-    status = `updated ${clock(ui.fetchedAt)}`;
+  } else if (s.fetchedAt) {
+    status = `updated ${clock(s.fetchedAt)}`;
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
-  return ` ${bold(title)}${dim(count)}${scope ? dim(` · ${scope}`) : ""}${gap}${paint(status)}`;
+  return ` ${bold(title)}${dim(count)}${note ? dim(` · ${note}`) : ""}${gap}${paint(status)}`;
 }
 
-// Keep the selected PR on the screen, and its repository and section headings
-// with it when it is the first PR of its group.
-function scrollTo(selLine, height) {
+// Whether `line` shows an item, which you can select.
+function isRow(line) {
+  return Number.isInteger(line?.index);
+}
+
+// Keep the selected item on the screen, and the headings above it with it
+// when it is the first item under them.
+function scrollTo(selLine, height, s) {
+  const heading = (line) => line && !isRow(line) && line.kind !== "gap";
   let top = selLine;
-  while (top > 0 && (ui.lines[top - 1]?.kind === "repo" || ui.lines[top - 1]?.kind === "section")) top -= 1;
-  if (top < ui.scroll) ui.scroll = top;
-  if (selLine >= ui.scroll + height) ui.scroll = selLine - height + 1;
-  ui.scroll = Math.max(0, Math.min(ui.scroll, ui.lines.length - height));
+  while (top > 0 && heading(s.lines[top - 1])) top -= 1;
+  if (top < s.scroll) s.scroll = top;
+  if (selLine >= s.scroll + height) s.scroll = selLine - height + 1;
+  s.scroll = Math.max(0, Math.min(s.scroll, s.lines.length - height));
 }
 
-function body(w, height) {
-  if (ui.help) {
-    const lines = helpLines(w);
-    ui.helpScroll = Math.max(0, Math.min(ui.helpScroll, lines.length - height));
-    return lines.slice(ui.helpScroll, ui.helpScroll + height);
+// The lines of the list, `height` of them at most: the help panel, the
+// view's rows, or what the view says when it has none.
+function body(w, height, s = ui) {
+  if (s.help) {
+    const lines = helpLines(w, s);
+    s.helpScroll = Math.max(0, Math.min(s.helpScroll, lines.length - height));
+    return lines.slice(s.helpScroll, s.helpScroll + height);
   }
-  if (!ui.lines.length) {
-    if (!ui.loaded && !ui.error) return [`  ${dim("Loading pull requests…")}`];
-    if (!ui.loaded) return [`  ${red(fit(ui.error, w - 2))}`, `  ${dim("r to retry")}`];
-    if (ui.prs.length) return [`  No pull requests in ${fit(scopeLabel(ui.scope, ui.tabRepos), w - 21)}`, `  ${dim("f shows all")}`];
-    return [`  No pull requests match`, `  ${dim(fit(ui.cfg.query, w - 2))}`];
-  }
-  const selLine = ui.lines.findIndex((l) => l.kind === "pr" && l.index === ui.selected);
-  scrollTo(selLine, height);
-  const visible = ui.lines.slice(ui.scroll, ui.scroll + height);
-  return bodyLines(visible, columns(ordered(), w), w, ui.selected);
-}
-
-function hint() {
-  if (ui.help) return "↑↓ scroll  any other key closes the help";
-  return `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+  if (!s.lines.length) return s.view.empty(s, w);
+  const selLine = s.lines.findIndex((l) => isRow(l) && l.index === s.selected);
+  scrollTo(selLine, height, s);
+  return s.view.rows(s.lines.slice(s.scroll, s.scroll + height), s, w);
 }
 
 // ---------------------------------------------------------------------------
@@ -2108,27 +2196,36 @@ function hint() {
 // them, so the help cannot show a mark that the list does not use.
 // ---------------------------------------------------------------------------
 
-const HELP_KEYS = [
+// The keys and the mouse of every view. The view's own keys go between the
+// moves and the rest.
+const HELP_MOVE_KEYS = [
   ["↑ ↓  k j", "Move the selection"],
   ["PgUp PgDn", "Move one page"],
   ["g G  Home End", "Go to the top or the bottom"],
-  ["⏎  o", "Open the selected PR in your browser"],
-  ["m", "Merge the selected PR: s squash, c merge commit, r rebase"],
-  ["M", "Merge as admin, past the branch rules, when GitHub lets you"],
-  ["a", "Approve the selected PR (asks y). Only PRs by other people"],
-  ["f", "Show only the PRs of the repo of this tab, or all PRs"],
+];
+
+const HELP_PANE_KEYS = [
   ["r", "Refresh now"],
   ["h  ?", "Show or hide this help"],
   ["q  Esc", "Close the list"],
 ];
 
-const HELP_MOUSE = [
-  ["Click", "Select a PR, and go to the tab that works on it"],
-  ["Double-click", "Open the PR in your browser"],
-  ["Wheel", "Move the selection"],
+const HELP_PANE_MOUSE = [["Wheel", "Move the selection"]];
+
+const PR_HELP_KEYS = [
+  ["⏎  o", "Open the selected PR in your browser"],
+  ["m", "Merge the selected PR: s squash, c merge commit, r rebase"],
+  ["M", "Merge as admin, past the branch rules, when GitHub lets you"],
+  ["a", "Approve the selected PR (asks y). Only PRs by other people"],
+  ["f", "Show only the PRs of the repo of this tab, or all PRs"],
 ];
 
-function helpMarks() {
+const PR_HELP_MOUSE = [
+  ["Click", "Select a PR, and go to the tab that works on it"],
+  ["Double-click", "Open the PR in your browser"],
+];
+
+function helpMarks(s) {
   return [
     [REVIEW_MARKS.APPROVED, "Approved"],
     [REVIEW_MARKS.CHANGES_REQUESTED, "A reviewer requested changes"],
@@ -2137,16 +2234,16 @@ function helpMarks() {
     [CI_MARKS.pending, "Checks still run"],
     [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
     [COMMENTS_MARK, "Review threads that nobody resolved"],
-    [MERGED_MARK, `Merged in the last ${ui.cfg.merged_minutes} minutes`],
+    [MERGED_MARK, `Merged in the last ${s.cfg.merged_minutes} minutes`],
     ["dim", "A draft PR"],
   ];
 }
 
 // What the list does now, from the configuration and the scope.
-function helpNow() {
-  const cfg = ui.cfg;
+function helpNow(s) {
+  const cfg = s.cfg;
   return [
-    ["Shows", ui.scope === "repo" ? `the PRs of ${scopeLabel("repo", ui.tabRepos)} (f for all)` : "all PRs (f for this repo)"],
+    ["Shows", s.scope === "repo" ? `the PRs of ${scopeLabel("repo", s.tabRepos)} (f for all)` : "all PRs (f for this repo)"],
     ["Your PRs", cfg.query],
     ["Reviews", cfg.review_query || "off (review_query = \"\")"],
     ["Merge", `${cfg.merge_method} is offered first`],
@@ -2156,8 +2253,9 @@ function helpNow() {
   ];
 }
 
-// The lines of the help panel, `w` cells wide.
-function helpLines(w) {
+// The lines of the help panel, `w` cells wide: the keys and the mouse of the
+// pane with those of the view, then the view's own tables.
+function helpLines(w, s = ui) {
   const lines = [];
   const table = (title, rows) => {
     if (lines.length) lines.push("");
@@ -2168,10 +2266,10 @@ function helpLines(w) {
       lines.push(`  ${pad(k, keyWidth)}  ${room > 0 ? dim(fit(text, room)) : ""}`);
     }
   };
-  table("Keys", HELP_KEYS);
-  table("Mouse", HELP_MOUSE);
-  table("Marks", helpMarks());
-  table("Now", helpNow());
+  const help = s.view.help(s);
+  table("Keys", [...HELP_MOVE_KEYS, ...help.keys, ...HELP_PANE_KEYS]);
+  table("Mouse", [...help.mouse, ...HELP_PANE_MOUSE]);
+  for (const [title, rows] of help.tables) table(title, rows);
   return lines;
 }
 // The screen row (from 1, as mouse reports count) of the first list line:
@@ -2189,26 +2287,27 @@ function screenWidth() {
   return Math.max(10, (process.stdout.columns || 80) - 1);
 }
 
-// The lines under the list, styled: the details of the selected PR, then
-// the question, the message or the hint.
-function footer(w) {
+// The lines under the list, styled: the view's details of the selected
+// item, then the question, the message or the hint.
+function footer(w, s = ui) {
   const room = w - 1;
-  const detail = detailLine(ui.lines.length ? ordered()[ui.selected] : null);
+  const detail = s.view.detail(s.lines.length ? s.items[s.selected] : null);
   const lines = wrap(detail, room, DETAIL_LINES, " · ").map((l) => ` ${dim(l)}`);
-  if (ui.confirm) {
-    const paint = ui.confirm.danger ? red : yellow;
-    lines.push(...wrap(ui.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));
-  } else if (ui.flash) {
-    lines.push(...wrap(ui.flash, room, MESSAGE_LINES).map((l) => ` ${dim(l)}`));
+  if (s.confirm) {
+    const paint = s.confirm.danger ? red : yellow;
+    lines.push(...wrap(s.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));
+  } else if (s.flash) {
+    lines.push(...wrap(s.flash, room, MESSAGE_LINES).map((l) => ` ${dim(l)}`));
   } else {
-    lines.push(` ${dim(fit(hint(), room))}`);
+    const hint = s.help ? "↑↓ scroll  any other key closes the help" : s.view.hint(s);
+    lines.push(` ${dim(fit(hint, room))}`);
   }
   return lines;
 }
 
 // How many rows the list has now: the screen without the header, the blank
 // line under it and the footer. At least one.
-function listHeight(footerLines = footer(screenWidth()).length) {
+function listHeight(s = ui, footerLines = footer(screenWidth(), s).length) {
   return Math.max(1, (process.stdout.rows || 24) - 2 - footerLines);
 }
 
@@ -2216,7 +2315,7 @@ function draw() {
   if (!process.stdout.isTTY) return;
   const w = screenWidth();
   const bottom = footer(w);
-  const height = listHeight(bottom.length);
+  const height = listHeight(ui, bottom.length);
   const lines = [header(w), "", ...body(w, height)]; // the list starts on BODY_ROW
   while (lines.length < height + 2) lines.push("");
   lines.length = height + 2;
@@ -2224,11 +2323,9 @@ function draw() {
   process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\r\n")}\x1b[J`);
 }
 
-function openSelected() {
-  const pr = ordered()[ui.selected];
-  if (!pr) return;
-  flash(`Opening #${pr.number} in your browser…`);
-  github.open(pr).catch((err) => flash(err.notSent ? err.message : `Could not open #${pr.number}: ${err.message}`));
+function openSelected(s = ui) {
+  const item = s.items[s.selected];
+  if (item) s.view.open(item);
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,11 +2379,9 @@ async function syncTabRepos(windowId) {
   draw();
 }
 
-// A tab switch: in "repo" scope, show the PRs of the new tab first, then
-// select the PR of the tab.
-async function onTab(windowId) {
-  if (ui.scope === "repo") await syncTabRepos(windowId);
-  selectTabPr(windowId);
+// A tab switch: the view decides what it means for the list.
+function onTab(windowId) {
+  return ui.view.tab(ui, windowId);
 }
 
 async function toggleScope() {
@@ -2480,13 +2575,13 @@ function ask(prompt, choices, danger = false) {
 // lands meanwhile, the question is asked again with the PR as it is now,
 // so it cannot offer to merge a PR that merged in between.
 async function startAction(kind) {
-  let pr = ordered()[ui.selected];
+  let pr = ui.items[ui.selected];
   if (!pr) return;
   const input = ui.input;
   const checking = `Checking whether you can bypass the rules of ${pr.base}…`;
   if (kind === "admin") flash(checking);
   let q = await question(kind, pr, { cfg: ui.cfg, github });
-  const now = ordered().find((p) => p.url === pr.url);
+  const now = ui.items.find((p) => p.url === pr.url);
   if (now && now !== pr) {
     // The rules of the branch are cached, so this does not wait again.
     pr = now;
@@ -2565,58 +2660,62 @@ function* keys(data) {
 const DOUBLE_CLICK_MS = 400;
 let lastClick = { index: -1, at: 0 };
 
-// A left click on a PR selects it and takes you to its tab. A double-click
-// opens it. The wheel moves the selection, and the list scrolls with it.
-// Clicks in other places, other buttons, releases and drags do nothing.
-function onMouse({ button, row, press }) {
+// A left click on an item selects it, and the view does what a click does
+// (the PR view takes you to the tab of the PR). A double-click opens it. The
+// wheel moves the selection, and the list scrolls with it. Clicks in other
+// places, other buttons, releases and drags do nothing.
+function onMouse({ button, row, press }, s = ui) {
   if (!press || button & 32) return; // 32: motion
-  if (button & 64) return select(ui.selected + ((button & 3) === 0 ? -1 : 1)); // 64: wheel
+  if (button & 64) return select(s.selected + ((button & 3) === 0 ? -1 : 1), s); // 64: wheel
   if ((button & 3) !== 0 || row < BODY_ROW) return; // 0: left button
   // A click under the list, on the details or the hint, selects nothing.
-  if (row >= BODY_ROW + listHeight()) return;
-  const line = ui.lines[ui.scroll + row - BODY_ROW];
-  if (line?.kind !== "pr") return;
-  select(line.index);
+  if (row >= BODY_ROW + listHeight(s)) return;
+  const line = s.lines[s.scroll + row - BODY_ROW];
+  if (!isRow(line)) return;
+  select(line.index, s);
   const now = Date.now();
   const double = lastClick.index === line.index && now - lastClick.at < DOUBLE_CLICK_MS;
-  // A third click starts again, and does not open the PR a second time.
+  // A third click starts again, and does not open the item a second time.
   lastClick = double ? { index: -1, at: 0 } : { index: line.index, at: now };
-  if (double) openSelected();
-  else goToTab(ordered()[line.index]);
+  if (double) openSelected(s);
+  else s.view.click(s.items[line.index]);
 }
 
 // A key while the help is open: the arrows, the pages and the wheel scroll
 // it, and any other key or a click closes it. So `q` and Esc close the help,
 // not the list.
-function helpKey(key) {
-  const page = Math.max(1, listHeight() - 1);
+function helpKey(key, s = ui) {
+  const page = Math.max(1, listHeight(s) - 1);
   const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
   if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
   const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
   if (step) {
-    ui.helpScroll = Math.max(0, ui.helpScroll + step);
+    s.helpScroll = Math.max(0, s.helpScroll + step);
     return;
   }
-  ui.help = false;
+  s.help = false;
 }
 
-function onKey(key, quit) {
+// A key or a mouse report. The pane answers a question, the help, the mouse,
+// the moves, opening, refreshing, the help key and quitting; the view's own
+// keys (view.keys) answer the rest.
+function onKey(key, quit, s = ui) {
   if (key === "\x03") return quit(); // Ctrl-C, also during a question
   // A key or a click makes a question that is still on its way out of date.
-  if (typeof key === "string" || key.press) ui.input += 1;
-  if (ui.confirm) {
+  if (typeof key === "string" || key.press) s.input += 1;
+  if (s.confirm) {
     // A mouse release, a motion or the wheel is not an answer.
     if (typeof key === "object" && (!key.press || key.button & 96)) return;
-    const { choices } = ui.confirm;
-    ui.confirm = null;
+    const { choices } = s.confirm;
+    s.confirm = null;
     const answer = typeof key === "string" ? key.toLowerCase() : "";
     const choice = Object.hasOwn(choices, answer) && choices[answer];
     if (choice) return choice();
-    return flash("Cancelled");
+    return flash("Cancelled", s);
   }
-  if (ui.help) return helpKey(key);
-  if (typeof key === "object") return onMouse(key);
-  const page = Math.max(1, listHeight() - 1);
+  if (s.help) return helpKey(key, s);
+  if (typeof key === "object") return onMouse(key, s);
+  const page = Math.max(1, listHeight(s) - 1);
   switch (key) {
     case "q":
     case "esc":
@@ -2624,39 +2723,33 @@ function onKey(key, quit) {
       return quit();
     case "up":
     case "k":
-      return select(ui.selected - 1);
+      return select(s.selected - 1, s);
     case "down":
     case "j":
-      return select(ui.selected + 1);
+      return select(s.selected + 1, s);
     case "pageup":
-      return select(ui.selected - page);
+      return select(s.selected - page, s);
     case "pagedown":
-      return select(ui.selected + page);
+      return select(s.selected + page, s);
     case "home":
     case "g":
-      return select(0);
+      return select(0, s);
     case "end":
     case "G":
-      return select(Infinity);
+      return select(Infinity, s);
     case "\r":
     case "o":
-      return openSelected();
+      return openSelected(s);
     case "r":
       return refresh();
-    case "m":
-      return startAction("merge");
-    case "M":
-      return startAction("admin");
-    case "a":
-      return startAction("approve");
     case "h":
     case "?":
-      ui.help = true;
-      ui.helpScroll = 0;
+      s.help = true;
+      s.helpScroll = 0;
       return;
-    case "f":
-      return toggleScope();
   }
+  const own = Object.hasOwn(s.view.keys, key) && s.view.keys[key];
+  if (own) return own(s);
 }
 
 function runPane() {
@@ -2690,13 +2783,12 @@ function runPane() {
   // The ages and the "updated" clock get old between refreshes.
   setInterval(draw, 30000).unref();
 
-  ui.scope = store.recall("scope", "all") === "repo" ? "repo" : "all";
-  // Following, and the PR of the tab you go to, come through the Rex port.
-  // The list knows which tab it is in once the bridge runs.
+  // Following, and the tab you go to, come through the Rex port. The list
+  // knows which tab it is in once the bridge runs.
   rexReady = rex.start();
   process.on("exit", () => rex.stop());
+  ui.view.start(ui);
   refresh();
-  if (ui.scope === "repo") rexReady.then(() => syncTabRepos());
   noteWidth();
 }
 
@@ -2764,6 +2856,12 @@ if (require.main === module) {
     detailLine,
     scopeLabel,
     helpLines,
+    header,
+    body,
+    footer,
+    onKey,
+    relayout,
+    prView,
     ciState,
     prMarks,
     toPr,
