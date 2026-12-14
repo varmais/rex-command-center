@@ -1157,6 +1157,24 @@ function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
   return { items, lines, ...placeSelection(items, selectedUrl, selected) };
 }
 
+// The labels of `issue`, as plain text: "bug, ui".
+function labelNames(issue) {
+  return issue.labels.map((l) => l.name).join(", ");
+}
+
+// One line about the selected issue, under the list:
+//   #512 · @maija · assigned @teemu · 4 comments · bug, ui
+// Nobody assigned and no comments say nothing. Every label shows, also
+// those that its row had no room for.
+function issueDetail(issue) {
+  if (!issue) return "";
+  const parts = [`#${issue.number}`, `@${issue.author}`];
+  if (issue.assignees.length) parts.push(`assigned ${issue.assignees.map((a) => `@${a}`).join(", ")}`);
+  if (issue.comments) parts.push(`${issue.comments} comment${issue.comments === 1 ? "" : "s"}`);
+  if (issue.labels.length) parts.push(labelNames(issue));
+  return parts.join(" · ");
+}
+
 // The same for all issue rows, so that the columns line up: the width of the
 // widest #number, and whether the age shows.
 function issueColumns(issues, w) {
@@ -1178,7 +1196,7 @@ function issueLine(issue, cols, w, selected) {
   const num = pad(`#${issue.number}`, cols.numWidth);
   const when = cols.age ? ` ${age(issue.createdAt).padStart(AGE_WIDTH)}` : "";
   const room = w - width(lead) - width(num) - 1 - width(when);
-  const names = issue.labels.map((l) => l.name).join(", ");
+  const names = labelNames(issue);
   const labelRoom = room - 2 - width(issue.title);
   const labels = names && labelRoom >= LABELS_MIN ? `  ${fit(names, labelRoom)}` : "";
   const title = fit(issue.title, room - width(labels));
@@ -2320,7 +2338,7 @@ const issueView = {
       note: reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []),
     };
   },
-  detail: () => "",
+  detail: issueDetail,
   keys: {
     i: (s) => switchView(s),
   },
@@ -3228,6 +3246,7 @@ if (require.main === module) {
     mergedQuery,
     listView,
     issueLayout,
+    issueDetail,
     rulesPath,
     question,
     perform,

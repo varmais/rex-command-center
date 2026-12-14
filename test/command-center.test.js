@@ -1183,6 +1183,21 @@ test("the issues view shows no issues of another tab's repos, and loads the tab'
   assert.equal(cc.issueView.header(s).count, "");
 });
 
+test("issueDetail says number, author, assignees, comments and every label", () => {
+  const labels = [{ name: "bug", color: "d73a4a" }, { name: "ui", color: "" }];
+  assert.equal(cc.issueDetail(issue(512, { assignees: ["teemu"], comments: 4, labels })), "#512 · @maija · assigned @teemu · 4 comments · bug, ui");
+  assert.equal(cc.issueDetail(issue(512, { assignees: ["teemu", "olli"], comments: 1 })), "#512 · @maija · assigned @teemu, @olli · 1 comment");
+  assert.equal(cc.issueDetail(issue(512)), "#512 · @maija");
+  assert.equal(cc.issueDetail(null), "");
+});
+
+test("the issues view's detail line wraps to a second line, and the list gets shorter for it", () => {
+  const labels = ["bug", "ui", "good first issue", "needs design"].map((name) => ({ name, color: "" }));
+  const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(512, { assignees: ["teemu", "olli"], comments: 12, labels })])] }));
+  assert.deepEqual(cc.footer(40, s), [" #512 · @maija · assigned @teemu, @olli", " 12 comments · bug, ui, good first issu…", " h help  ↑↓ move  ⏎ open  i PRs  r refr…"]);
+  assert.deepEqual(cc.footer(100, s).length, 2);
+});
+
 test("the issues view's hint goes back to PRs, and m, M, a and f do nothing in it", () => {
   const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(2), issue(1)])] }));
   assert.equal(cc.issueView.hint(s), "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit");

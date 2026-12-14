@@ -207,6 +207,16 @@ list looks up its repos and shows their issues, without a key. A tab with no
 repo shows `No repo in this tab · i back to PRs`, and the list stays on
 issues until you press `i`.
 
+The line above the key hints tells you more about the selected issue: its
+number, author, assignees, comment count and all its labels. When it does not
+fit, it wraps onto a second line, and the list is one line shorter:
+
+```text
+ #512 · @maija · assigned @teemu · 4 comments · bug, ui
+```
+
+Nobody assigned and no comments are left out.
+
 The list loads the newest 100 open issues of each repo. When a repo has
 more, the header says how many more, for example `Issues 100 +8 more`.
 
