@@ -343,10 +343,12 @@ shows without a new list. The file is `rex/command-center.toml` in
   100 review threads.
 - **Offline or logged out.** The list keeps the last PRs that it got, and
   shows the error in its header.
-- **One Rex call for all panes.** [`lib/snapshot.lua`](lib/snapshot.lua) runs
-  with `rex do`. It reads each session, tab and pane, with the folder, the
-  agent and the width of each terminal. One process reads all of this, not one
-  `rex` command for each pane.
+- **The snapshot.** To find the tab of a PR, the list reads each session,
+  tab and pane through the bridge, with the folder, the program, the title
+  and the width of each terminal. The agent of a pane comes from its Program
+  Status record (Claude Code, Codex and Gemini CLI write one), or else from
+  the name of the program in front. It asks for all panes at once, and Rex
+  answers each call in some milliseconds.
 - **The bridge.** While the list runs, it also runs
   [`lib/bridge.lua`](lib/bridge.lua) with `rex do`. This script stays
   connected to the Rex server. It talks to the list over a Unix socket in the

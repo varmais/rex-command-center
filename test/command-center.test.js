@@ -1205,14 +1205,16 @@ test("the socket is in the OS temp folder, one per connection, and goes when the
 // ---------------------------------------------------------------------------
 
 // A tab as session.view gives it, from its panes as [id, x, y, w, h] in
-// fractions of the tab.
+// fractions of the tab. Each pane is a terminal with the label "shell",
+// unless a sixth item gives other fields of its block.
 function tabOf(window_id, panes, extra = {}) {
-  const leaf = ([block_id, ...rect]) => ({ block_id, rect });
+  const leaf = ([block_id, x, y, w, h]) => ({ block_id, rect: [x, y, w, h] });
   const chain = (rest) => (rest.length === 1 ? leaf(rest[0]) : { rect: [0, 0, 1, 1], split: { before: leaf(rest[0]), after: chain(rest.slice(1)) } });
+  const block = ([block_id, , , , , fields]) => ({ block_id, label: "shell", creator_name: "com.superlogical.terminal", host_id: "h1", ...fields });
   return {
     window_id,
     focused_block_id: panes[0][0],
-    layers: [{ kind: "tiled", blocks: panes.map(([block_id]) => ({ block_id })), layout: chain(panes) }],
+    layers: [{ kind: "tiled", blocks: panes.map(block), layout: chain(panes) }],
     ...extra,
   };
 }
@@ -1242,19 +1244,30 @@ function layout() {
   };
 }
 
-function memoryBridge({ sessions = layout(), sizes = {}, clients = [], fails = () => false } = {}) {
+// The calls that only read.
+const READS = ["session.list", "session.view", "server.status", "client.list", "size", "process", "program_status", "title"];
+
+// `panes` gives, by block ID, what a terminal's `process`, `program_status`
+// and `title` answer; a pane it does not name runs a shell. `fails(name,
+// params)` says which calls fail.
+function memoryBridge({ sessions = layout(), sizes = {}, panes = {}, clients = [], host_id = "h1", fails = () => false } = {}) {
   const sent = [];
   const answer = (name, params) => {
     sent.push([name, params]);
-    if (fails(name)) return Promise.reject(new Error(`${name} failed`));
-    if (name === "session.list") return { sessions: Object.keys(sessions).map((session_id) => ({ session_id })) };
+    if (fails(name, params)) return Promise.reject(new Error(`${name} failed`));
+    if (name === "session.list") return { sessions: Object.keys(sessions).map((session_id) => ({ session_id, label: sessions[session_id].label })) };
     if (name === "session.view") {
       const s = sessions[params.session_id];
       if (!s) return Promise.reject(new Error("no such session"));
       return { session_id: params.session_id, ...structuredClone(s) };
     }
+    if (name === "server.status") return { host_id };
     if (name === "size") return sizes[params.block_id] || { columns: 80, desired: [] };
+    if (name === "process") return panes[params.block_id]?.process || { foreground: { pid: 100, name: "zsh", argv0: "-zsh", cwd: "/home/ann" } };
+    if (name === "program_status") return panes[params.block_id]?.program_status || { records: [] };
+    if (name === "title") return { title: panes[params.block_id]?.title || "" };
     if (name === "client.list") return { clients };
+    if (name === "session.new_split") return { block_id: "new" };
     return {};
   };
   const listeners = [];
@@ -1263,7 +1276,7 @@ function memoryBridge({ sessions = layout(), sizes = {}, clients = [], fails = (
     sent,
     // What the port changed: the calls without the reads.
     get changes() {
-      return sent.filter(([name]) => !["session.list", "session.view", "size", "client.list"].includes(name));
+      return sent.filter(([name]) => !READS.includes(name));
     },
     call: async (method, params) => asLua(await answer(method, params)),
     blockCall: async (flavor, method, params) => {
@@ -1493,6 +1506,121 @@ test("the list notes its width only when it shares its tab, the tab is not zoome
   }
 });
 
+// The snapshot as JSON gives it: without the fields that Rex did not give.
+const asJson = (value) => JSON.parse(JSON.stringify(value));
+
+test("the snapshot has every session, tab and pane, with the folder, program, title, width and place of each terminal", async () => {
+  const sessions = {
+    s1: {
+      label: "work",
+      active_window_id: "w2",
+      windows: [
+        tabOf("w1", [["a", 0, 0, 0.5, 1], ["web", 0.5, 0, 0.5, 1, { label: "docs", creator_name: "com.example.web" }]], { label: "api", zoomed_block_id: "a" }),
+        tabOf("w2", [["b", 0, 0, 1, 1]], { label: "" }),
+      ],
+    },
+  };
+  // A floating pane over the first tab.
+  sessions.s1.windows[0].layers.push({ kind: "floating", blocks: [{ block_id: "f", label: "shell", creator_name: "com.superlogical.terminal", host_id: "h1" }] });
+  const bridge = memoryBridge({
+    sessions,
+    sizes: { a: { columns: 120, desired: [] } },
+    panes: { a: { process: { foreground: { pid: 7, name: "node", argv0: "node", cwd: "/src/api" } }, title: "npm test" } },
+  });
+  const snap = await portOf(bridge).snapshot();
+  const shell = { cwd: "/home/ann", pid: 100, agent: "", title: "", columns: 80 };
+  assert.deepEqual(asJson(snap), {
+    host_id: "h1",
+    sessions: [
+      {
+        session_id: "s1",
+        label: "work",
+        active_window_id: "w2",
+        windows: [
+          {
+            window_id: "w1",
+            label: "api",
+            number: 1,
+            focused_block_id: "a",
+            zoomed_block_id: "a",
+            blocks: [
+              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", title: "npm test", columns: 120 },
+              // Only a terminal has a folder and a program.
+              { block_id: "web", label: "docs", layer: "tiled", rect: [0.5, 0, 0.5, 1], terminal: false, host_id: "h1" },
+              // A floating pane has no place in the tiled layout.
+              { block_id: "f", label: "shell", layer: "floating", terminal: true, host_id: "h1", ...shell },
+            ],
+          },
+          {
+            window_id: "w2",
+            label: "",
+            number: 2,
+            focused_block_id: "b",
+            blocks: [{ block_id: "b", label: "shell", layer: "tiled", rect: [0, 0, 1, 1], terminal: true, host_id: "h1", ...shell }],
+          },
+        ],
+      },
+    ],
+  });
+  // It only reads.
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("the agent of a pane comes from its newest Program Status record of an agent, or else from the name of its program", async () => {
+  const record = (app, updated_at, pid, extra = {}) => ({ app, updated_at, owner: { pid }, ...extra });
+  const shell = { pid: 100, name: "zsh", argv0: "-zsh", cwd: "/w" };
+  // [what, process foreground, Program Status records, agent, agent_pid]
+  const cases = [
+    ["a record wins over the program name", { pid: 9, name: "codex", argv0: "codex" }, [record("claude-code", "2026-12-14T10:00:00Z", 7)], "claude", 7],
+    [
+      "the newest record wins",
+      shell,
+      [record("claude-code", "2026-12-14T10:00:00Z", 1), record("codex-cli", "2026-12-14T11:00:00Z", 2), record("gemini-cli", "2026-12-14T09:00:00Z", 3)],
+      "codex",
+      2,
+    ],
+    ["the app a record runs for counts", shell, [record("node", "2026-12-14T10:00:00Z", 4, { effective_app: "gemini-cli" })], "gemini", 4],
+    ["a record of a program that is no agent does not count", shell, [record("npm", "2026-12-14T10:00:00Z", 5)], "", undefined],
+    // Claude Code runs under the name of its version.
+    ["the name it was started with", { pid: 11, name: "2.1.347", argv0: "/Users/ann/.local/bin/claude", invoked_path: "/Users/ann/.local/bin/claude" }, [], "claude", 11],
+    ["a login shell's dash does not hide it", { pid: 12, name: "x", argv0: "-aider" }, [], "aider", 12],
+    ["the path it was started from", { pid: 13, name: "x", argv0: "x", invoked_path: "/opt/bin/goose" }, [], "goose", 13],
+    ["the name of the process", { pid: 14, name: "opencode", argv0: "/usr/bin/env" }, [], "opencode", 14],
+    ["a shell is no agent", shell, [], "", undefined],
+    ["a pane with no program in front is no agent", undefined, [], "", undefined],
+  ];
+  const panes = {};
+  const ids = cases.map((_, i) => `p${i}`);
+  cases.forEach(([, foreground, records], i) => (panes[ids[i]] = { process: { foreground }, program_status: { records } }));
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", ids.map((id, i) => [id, i / ids.length, 0, 1 / ids.length, 1]))] } };
+  const snap = await portOf(memoryBridge({ sessions, panes })).snapshot();
+  const blocks = snap.sessions[0].windows[0].blocks;
+  cases.forEach(([what, , , agent, pid], i) => assert.deepEqual([blocks[i].agent, blocks[i].agent_pid], [agent, pid], what));
+});
+
+test("a remote pane keeps the host of its block, so the tab lookups skip its folder", async () => {
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", [["here", 0, 0, 0.5, 1], ["there", 0.5, 0, 0.5, 1, { host_id: "h2" }]])] } };
+  const snap = await portOf(memoryBridge({ sessions, host_id: "h1" })).snapshot();
+  assert.deepEqual(
+    cc.panesOf(snap).map((p) => [p.block_id, p.remote]),
+    [
+      ["here", false],
+      ["there", true],
+    ],
+  );
+});
+
+test("the snapshot leaves out a session it cannot read, and the fields of a call that fails", async () => {
+  const bridge = memoryBridge({ fails: (name, params) => (name === "session.view" && params.session_id === "s2") || name === "process" });
+  const snap = await portOf(bridge).snapshot();
+  assert.deepEqual(
+    snap.sessions.map((s) => s.session_id),
+    ["s1"],
+  );
+  const a = snap.sessions[0].windows[0].blocks[0];
+  assert.deepEqual([a.block_id, a.cwd, a.pid, a.agent, a.columns], ["a", "", undefined, "", 80]);
+});
+
 test("when Rex fails every call, the port does nothing, throws nothing, and still selects the PR of a tab", async () => {
   const bridge = memoryBridge({ fails: () => true });
   const store = memoryStore();
@@ -1502,6 +1630,7 @@ test("when Rex fails every call, the port does nothing, throws nothing, and stil
   assert.equal(await port.showTab({ session_id: "s1", window_id: "w2" }), false);
   await port.noteWidth();
   assert.deepEqual(store.values, {});
+  assert.deepEqual(await port.snapshot(), { sessions: [] });
   await bridge.switchTo("s1", "w2");
   assert.deepEqual(tabs, ["w2"]);
 });
@@ -1522,7 +1651,6 @@ test("a bridge that cannot run makes the port answer as no-Rex, and say why", as
     bridge: cc.bridgeConnection({ start, timers: fakeClock(), onChange: () => (changed += 1) }),
     ownPane: "me",
     store: memoryStore(),
-    snapshot: async () => assert.fail("no snapshot without the bridge"),
   });
   t.after(() => port.stop());
   await port.start();
@@ -1542,6 +1670,18 @@ test("no-Rex answers with no session, no tab, no width and no snapshot", async (
   assert.equal(none.off, "");
   assert.equal(none.tabRepos, undefined);
   none.stop();
+});
+
+test("with no-Rex the tab lookups find no tab and no repositories; demo's tab works on its made-up repository", async (t) => {
+  // A test runs outside Rex, so the list has no-Rex.
+  const pr = { number: 1, url: "u1", branch: "fix/x", repo: "acme/web" };
+  assert.equal(await cc.tabFor(pr), null);
+  assert.equal(await cc.prOfTab("w1"), null);
+  assert.deepEqual(await cc.reposOfTab(), []);
+  cc.useSettings(cc.settingsOf({ ...home, COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  assert.equal(await cc.tabFor(pr), null);
+  assert.deepEqual(await cc.reposOfTab(), ["acme/api-server"]);
 });
 
 test("demo mode and a list outside Rex get no-Rex, and start no bridge; a list in a Rex pane gets the bridge", async (t) => {

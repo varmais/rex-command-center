@@ -30,7 +30,6 @@ const net = require("node:net");
 const { homedir, tmpdir } = require("node:os");
 const { join } = require("node:path");
 
-const SNAPSHOT_LUA = join(__dirname, "lib", "snapshot.lua");
 const TERMINAL_FLAVOR = "com.superlogical.terminal.shell";
 // The label of the block of the list. `--open` finds the list by it.
 const TITLE = "Command Center";
@@ -1015,15 +1014,6 @@ function apiSync(method, params) {
   return r.status === 0 ? parseJson(r.stdout) : null;
 }
 
-// Every session, tab and pane, with the folder and agent of each pane, from
-// lib/snapshot.lua. One `rex do` reads all of it.
-async function snapshotLua() {
-  const r = await run(settings.rex, ["do", SNAPSHOT_LUA], { encoding: "utf8", timeout: 15000, maxBuffer: 64 << 20 });
-  if (r.error) return { sessions: [] };
-  const line = `${r.stdout}`.trim().split(/\r?\n/).pop();
-  return parseJson(line) || { sessions: [] };
-}
-
 // All blocks of the layers of a tab.
 function blocksOf(window) {
   return listOf(window?.layers).flatMap((l) => listOf(l.blocks).map((b) => b.block_id));
@@ -1034,16 +1024,7 @@ function blocksOf(window) {
 // between two panes of it. Only the tiled layout counts.
 function rightEdge(window, except) {
   const tiled = listOf(window?.layers).find((l) => l.kind === "tiled");
-  const leaves = [];
-  const walk = (node) => {
-    if (!node) return;
-    if (node.block_id && node.block_id !== except) leaves.push({ id: node.block_id, rect: node.rect || [0, 0, 0, 0] });
-    if (node.split) {
-      walk(node.split.before);
-      walk(node.split.after);
-    }
-  };
-  walk(tiled?.layout);
+  const leaves = [...rectsOf(tiled?.layout)].filter(([id]) => id !== except).map(([id, rect]) => ({ id, rect: rect || [0, 0, 0, 0] }));
   const right = (l) => l.rect[0] + l.rect[2];
   let best = null;
   for (const l of leaves) {
@@ -1296,7 +1277,12 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 //   ownSession()        → the session of the list, or ""
 //   showTab(tab)        shows { session_id, window_id }; → whether it did
 //   noteWidth()         remembers the width of the list in the store
-//   snapshot()          → every session, tab and pane (see lib/snapshot.lua)
+//   snapshot()          → every session, tab and pane: { host_id, sessions:
+//                       [{ session_id, label, active_window_id, windows:
+//                       [{ window_id, label, number, focused_block_id,
+//                       zoomed_block_id, blocks: [{ block_id, label, layer,
+//                       rect, terminal, host_id, and for a terminal cwd, pid,
+//                       agent, agent_pid, title, columns }] }] }] }
 //   off                 why the Rex features are off, or ""
 //   tabRepos            in demo mode, the made-up repositories of every tab
 //
@@ -1319,7 +1305,7 @@ const LEAVE_COOLDOWN_MS = 1000;
 // `bridge` is a bridge connection, or an in-memory bridge in the tests.
 // `follow()` says whether the list follows you now: the config can change
 // while the list runs.
-function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, timers = globalThis, snapshot = snapshotLua }) {
+function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, timers = globalThis }) {
   const call = (method, params) => bridge.call(method, params);
   // Rex events are handled one at a time, in order, as a Rex script would.
   let queue = Promise.resolve();
@@ -1459,9 +1445,52 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     if (size?.columns && listOf(size.desired).length) store.remember("width", size.columns);
   }
 
+  // Every session, tab and pane. Each pane takes four calls, so the calls go
+  // out together: Rex answers each in some milliseconds.
+  async function snapshot() {
+    const [list, status] = await Promise.all([call("session.list", {}), call("server.status", {}).catch(() => null)]);
+    const sessions = await Promise.all(listOf(list?.sessions).map((s) => sessionOf(s).catch(() => null)));
+    // A session that closed while the snapshot was taken is left out.
+    return { host_id: status?.host_id, sessions: sessions.filter(Boolean) };
+  }
+
+  async function sessionOf(s) {
+    const view = await call("session.view", { session_id: s.session_id });
+    const windows = listOf(view?.windows).map(async (w, i) => {
+      const blocks = listOf(w.layers).flatMap((layer) => {
+        const where = rectsOf(layer.layout);
+        return listOf(layer.blocks).map((b) => blockOf(s.session_id, b, layer.kind, where.get(b.block_id)));
+      });
+      return {
+        window_id: w.window_id,
+        label: w.label || "",
+        number: i + 1,
+        focused_block_id: w.focused_block_id,
+        zoomed_block_id: w.zoomed_block_id,
+        blocks: await Promise.all(blocks),
+      };
+    });
+    return {
+      session_id: s.session_id,
+      label: s.label || "",
+      active_window_id: view?.active_window_id,
+      windows: await Promise.all(windows),
+    };
+  }
+
+  // A block, and for a terminal its folder, its program and agent, its title
+  // and its width. A call that fails leaves its fields empty.
+  async function blockOf(sessionId, b, layer, rect) {
+    const block = { block_id: b.block_id, label: b.label || "", layer, rect, terminal: b.creator_name === TERMINAL, host_id: b.host_id };
+    if (!block.terminal) return block;
+    const ask = (method) => bridge.blockCall(TERMINAL, method, { session_id: sessionId, block_id: b.block_id }).catch(() => null);
+    const [p, status, title, size] = await Promise.all(["process", "program_status", "title", "size"].map(ask));
+    const fg = p?.foreground;
+    return { ...block, cwd: fg?.cwd || "", pid: fg?.pid, ...agentOf(fg, status), title: title?.title || "", columns: size?.columns };
+  }
+
   // Each answer of the port: what it gives when Rex fails it.
   const safely = (fn, fallback) => (...args) => fn(...args).catch(() => fallback);
-  const none = noRex();
   return {
     start: () => bridge.open(),
     stop: () => bridge.close(),
@@ -1471,9 +1500,51 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     ownSession: safely(ownSession, ""),
     showTab: safely(showTab, false),
     noteWidth: safely(noteWidth, undefined),
-    // Without a bridge, the list is as it is outside Rex.
-    snapshot: () => (bridge.off ? none.snapshot() : snapshot()),
+    // When Rex cannot be asked, the list is as it is outside Rex.
+    snapshot: safely(snapshot, { sessions: [] }),
   };
+}
+
+// Program names that count as agents.
+const AGENTS = new Set(["claude", "codex", "gemini", "opencode", "aider", "amp", "goose", "cursor-agent", "copilot", "crush", "qwen", "droid", "kiro-cli"]);
+
+// Names of apps in Program Status records (OSC 7501), as agent names.
+const AGENT_APPS = { "claude-code": "claude", "codex-cli": "codex", "gemini-cli": "gemini" };
+
+// The last part of a path.
+function baseName(path) {
+  return String(path || "").split(/[/\\]/).pop();
+}
+
+// The agent of a pane, as { agent, agent_pid }: from its newest Program
+// Status record of an agent, or else from the name of the program in front
+// (`fg`, from the terminal's `process`). An agent says what it does in its
+// record, so the record wins over a name. `agent` is "" when no agent runs.
+function agentOf(fg, status) {
+  let best = null;
+  for (const rec of listOf(status?.records)) {
+    const app = rec.effective_app || rec.app;
+    const name = AGENT_APPS[app] || app;
+    if (AGENTS.has(name) && (!best || String(rec.updated_at || "") > String(best.rec.updated_at || ""))) best = { rec, name };
+  }
+  if (best) return { agent: best.name, agent_pid: best.rec.owner?.pid };
+  // A login shell has a "-" before its name. An agent can run under a
+  // name of its version, so its path counts too.
+  for (const name of [baseName(fg?.argv0).replace(/^-/, ""), baseName(fg?.invoked_path), fg?.name || ""]) {
+    if (AGENTS.has(name)) return { agent: name, agent_pid: fg.pid };
+  }
+  return { agent: "", agent_pid: undefined };
+}
+
+// The rectangle of each block in a layout tree, as fractions of the tab.
+function rectsOf(node, out = new Map()) {
+  if (!node || typeof node !== "object") return out;
+  if (node.block_id) out.set(node.block_id, node.rect);
+  if (node.split) {
+    rectsOf(node.split.before, out);
+    rectsOf(node.split.after, out);
+  }
+  return out;
 }
 
 // No-Rex: what answers for the Rex port in demo mode, outside Rex, and when
@@ -2676,6 +2747,7 @@ if (require.main === module) {
   useSettings(settingsOf({}));
   module.exports = {
     settingsOf,
+    useSettings,
     storeIn,
     stylesOf,
     parseToml,
@@ -2705,6 +2777,9 @@ if (require.main === module) {
     noRex,
     rexFor,
     panesOf,
+    tabFor,
+    prOfTab,
+    reposOfTab,
     fit,
     wrap,
     width,
