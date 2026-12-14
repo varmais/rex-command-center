@@ -1,5 +1,7 @@
 // Tests for command-center.js. They need neither Rex nor GitHub: GitHub is
-// reached through the github port, and the tests give it a fake `gh`.
+// reached through the github port, and the tests give it a fake `gh`. Rex is
+// reached through the Rex port, and the tests give it an in-memory bridge, or
+// a JS peer on a real socket in place of lib/bridge.lua.
 // Run them with: node --test test/
 
 "use strict";
@@ -800,4 +802,1071 @@ test("helpLines lists every key, the marks and the configuration, within the wid
   for (const mark of ["📝", "✋", "✅", "❌", "🟡", "🔀", "💬", "🟣"]) assert.ok(text.includes(mark), mark);
   assert.ok(text.includes("is:pr is:open author:@me archived:false"));
   for (const line of lines) assert.ok(cc.width(line) <= 70, line);
+});
+
+// Settings: what the list takes from its environment. A home folder in the
+// environment, so that the paths do not depend on the machine.
+const home = { HOME: "/home/ann" };
+
+test("settings without overrides: rex on the PATH, no pane, no demo, the usual folders, no colour", () => {
+  const s = cc.settingsOf(home);
+  assert.equal(s.rex, "rex");
+  assert.equal(s.ownPane, "");
+  assert.equal(s.demo, false);
+  assert.equal(s.home, "/home/ann");
+  assert.equal(s.configPath, "/home/ann/.config/rex/command-center.toml");
+  assert.equal(s.stateDir, "/home/ann/.local/state/rex/command-center");
+  assert.equal(s.claudeDir, "/home/ann/.claude");
+  assert.equal(s.color, false);
+  assert.equal(s.columns, 0);
+  assert.equal(s.mode, "run");
+});
+
+test("settings take each override from the environment", () => {
+  const s = cc.settingsOf({
+    ...home,
+    REX_BIN: "/opt/rex/bin/rex",
+    REX_BLOCK: "b-7",
+    COMMAND_CENTER_DEMO: "1",
+    XDG_CONFIG_HOME: "/xdg/config",
+    XDG_STATE_HOME: "/xdg/state",
+    CLAUDE_CONFIG_DIR: "/claude",
+  });
+  assert.equal(s.rex, "/opt/rex/bin/rex");
+  assert.equal(s.ownPane, "b-7");
+  assert.equal(s.demo, true);
+  assert.equal(s.configPath, "/xdg/config/rex/command-center.toml");
+  assert.equal(s.stateDir, "/xdg/state/rex/command-center");
+  assert.equal(s.claudeDir, "/claude");
+  assert.equal(cc.settingsOf({ ...home, COLUMNS: "132" }).columns, 132);
+  // COMMAND_CENTER_CONFIG names the file, and wins over XDG_CONFIG_HOME.
+  assert.equal(cc.settingsOf({ ...home, XDG_CONFIG_HOME: "/xdg/config", COMMAND_CENTER_CONFIG: "/etc/cc.toml" }).configPath, "/etc/cc.toml");
+  // Only "1" turns demo mode on.
+  assert.equal(cc.settingsOf({ ...home, COMMAND_CENTER_DEMO: "0" }).demo, false);
+});
+
+test("settings take the mode and the pane to open beside from the arguments", () => {
+  assert.equal(cc.settingsOf(home, ["--open"]).mode, "open");
+  assert.equal(cc.settingsOf(home, ["--once"]).mode, "once");
+  // block=ID comes from an init.lua action; without it, the list opens beside
+  // the pane where you ran the command.
+  assert.equal(cc.settingsOf({ ...home, REX_BLOCK: "b-1" }, ["--open", "block=b-2"]).openBeside, "b-2");
+  assert.equal(cc.settingsOf({ ...home, REX_BLOCK: "b-1" }, ["--open"]).openBeside, "b-1");
+  assert.equal(cc.settingsOf(home, ["--open"]).openBeside, "");
+});
+
+test("a new pane gets the environment that makes the opened list use the folders of the shell", () => {
+  // You set the folders in your shell only. The Rex server, whose
+  // environment the new pane otherwise gets, has none of them, or others.
+  const shell = cc.settingsOf(
+    {
+      ...home,
+      REX_BIN: "/opt/rex/bin/rex",
+      REX_BLOCK: "b-1",
+      COMMAND_CENTER_DEMO: "1",
+      XDG_CONFIG_HOME: "/xdg/config",
+      XDG_STATE_HOME: "/xdg/state",
+      CLAUDE_CONFIG_DIR: "/claude",
+    },
+    ["--open"],
+  );
+  for (const server of [home, { ...home, XDG_CONFIG_HOME: "/srv/config", XDG_STATE_HOME: "/srv/state", CLAUDE_CONFIG_DIR: "/srv/claude" }]) {
+    // Rex sets REX_BLOCK in the new pane.
+    const list = cc.settingsOf({ ...server, ...shell.paneEnv, REX_BLOCK: "b-9" });
+    assert.equal(list.rex, "/opt/rex/bin/rex");
+    assert.equal(list.demo, true);
+    assert.equal(list.configPath, "/xdg/config/rex/command-center.toml");
+    assert.equal(list.stateDir, "/xdg/state/rex/command-center");
+    assert.equal(list.claudeDir, "/claude");
+    assert.equal(list.mode, "run");
+  }
+  // Without overrides, the list resolves the usual folders, also when the
+  // server has others.
+  const plain = cc.settingsOf(home, ["--open"]);
+  const list = cc.settingsOf({ ...home, XDG_STATE_HOME: "/srv/state", CLAUDE_CONFIG_DIR: "/srv/claude", ...plain.paneEnv });
+  assert.equal(list.demo, false);
+  assert.equal(list.configPath, "/home/ann/.config/rex/command-center.toml");
+  assert.equal(list.stateDir, "/home/ann/.local/state/rex/command-center");
+  assert.equal(list.claudeDir, "/home/ann/.claude");
+  // The pane does not get its own pane from the shell.
+  assert.equal(shell.paneEnv.REX_BLOCK, undefined);
+});
+
+// A new temporary folder, removed when test `t` ends.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "command-center-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("the store remembers a value in a folder that it creates, and gives it back", (t) => {
+  const dir = path.join(tempDir(t), "rex", "command-center");
+  const store = cc.storeIn(dir);
+  assert.equal(store.recall("width", 0), 0);
+  store.remember("width", 72);
+  store.remember("scope", "repo");
+  assert.equal(store.recall("width", 0), 72);
+  assert.equal(cc.storeIn(dir).recall("scope", "all"), "repo");
+  // One JSON file for each value.
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "width.json"), "utf8")), { width: 72 });
+});
+
+test("the store falls back to the default on a bad file, and ignores a write that fails", (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, "scope.json"), "{not json");
+  fs.writeFileSync(path.join(dir, "width.json"), "{}");
+  const store = cc.storeIn(dir);
+  assert.equal(store.recall("scope", "all"), "all");
+  assert.equal(store.recall("width", 0), 0);
+  // The state folder cannot be made: a file has its name.
+  const blocked = path.join(dir, "scope.json", "rex");
+  assert.doesNotThrow(() => cc.storeIn(blocked).remember("scope", "repo"));
+  assert.equal(cc.storeIn(blocked).recall("scope", "all"), "all");
+});
+
+test("colour is on in a terminal and off elsewhere, and reaches the styled text", () => {
+  const on = cc.settingsOf(home, [], { tty: true });
+  const off = cc.settingsOf(home, [], { tty: false });
+  assert.equal(on.color, true);
+  assert.equal(off.color, false);
+  const lit = cc.stylesOf(on);
+  assert.equal(lit.bold("Keys"), "\x1b[1mKeys\x1b[22m");
+  assert.equal(lit.dim("draft"), "\x1b[2mdraft\x1b[22m");
+  assert.equal(lit.red("ADMIN"), "\x1b[31mADMIN\x1b[39m");
+  assert.equal(lit.yellow("Merge?"), "\x1b[33mMerge?\x1b[39m");
+  assert.equal(lit.inverse("#5"), "\x1b[7m#5\x1b[27m");
+  // Empty text gets no codes.
+  assert.equal(lit.dim(""), "");
+  const plain = cc.stylesOf(off);
+  for (const name of ["bold", "dim", "red", "yellow", "inverse"]) assert.equal(plain[name]("Keys"), "Keys");
+});
+
+// ---------------------------------------------------------------------------
+// The bridge connection, over a real Unix socket. A JS peer stands in for
+// `nc -U` and lib/bridge.lua: it connects to the socket, reads the requests
+// and answers them as the test says.
+// ---------------------------------------------------------------------------
+
+const net = require("node:net");
+
+// A clock that moves only when the test says, for the timeouts and the
+// restart.
+function fakeClock() {
+  let now = 0;
+  let next = 0;
+  const due = new Map();
+  return {
+    setTimeout(fn, ms) {
+      next += 1;
+      due.set(next, { at: now + ms, fn });
+      return next;
+    },
+    clearTimeout(id) {
+      due.delete(id);
+    },
+    get pending() {
+      return due.size;
+    },
+    tick(ms) {
+      const end = now + ms;
+      for (;;) {
+        const [id, t] = [...due].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0] || [];
+        if (!id) break;
+        due.delete(id);
+        now = t.at;
+        t.fn();
+      }
+      now = end;
+    },
+  };
+}
+
+// Waits until `ready()` is true: socket I/O takes some turns of the event loop.
+async function until(ready, what = "the condition") {
+  for (let i = 0; i < 500; i++) {
+    if (ready()) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+// A `start` for the connection that starts a JS peer in place of the bridge.
+// `answer(req, peer)` returns the reply line's object, or nothing to stay
+// silent. `peers` lists each peer started, newest last.
+function peerBridge(answer = (req) => ({ id: req.id, result: { echo: req } })) {
+  const peers = [];
+  const start = (sock) => {
+    let exit;
+    const peer = { sock, got: [], exited: new Promise((r) => (exit = r)) };
+    peer.socket = net.connect(sock);
+    let buf = "";
+    peer.socket.setEncoding("utf8");
+    peer.socket.on("data", (d) => {
+      buf += d;
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const msg = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        peer.got.push(msg);
+        const reply = msg.id !== undefined && answer(msg, peer);
+        if (reply) peer.send(reply);
+      }
+    });
+    peer.send = (obj) => peer.socket.write(`${JSON.stringify(obj)}\n`);
+    // The bridge dies: the socket closes, and the process ends.
+    peer.die = () => {
+      peer.socket.destroy();
+      exit({ fail: "" });
+    };
+    // Like nc, it ends when it cannot connect: "close" comes next.
+    peer.socket.on("error", () => {});
+    peer.socket.on("close", () => exit({ fail: "" }));
+    peers.push(peer);
+    return { stop: peer.die, exited: peer.exited };
+  };
+  return { start, peers };
+}
+
+// A connection with a fake clock, opened, with its first peer connected.
+async function openBridge(t, answer, options = {}) {
+  const clock = fakeClock();
+  const { start, peers } = peerBridge(answer);
+  const bridge = cc.bridgeConnection({ start, timers: clock, ...options });
+  t.after(() => bridge.close());
+  // Open resolves once the bridge has connected.
+  await bridge.open();
+  assert.equal(bridge.up, true);
+  return { bridge, clock, peers };
+}
+
+test("the bridge connection matches replies to requests by id, and passes events on", async (t) => {
+  const held = [];
+  const { bridge, peers } = await openBridge(t, (req) => {
+    held.push(req);
+    // Answer both, the second one first.
+    if (held.length === 2) {
+      peers[0].send({ id: held[1].id, result: { n: 2 } });
+      peers[0].send({ id: held[0].id, result: { n: 1 } });
+    }
+  });
+  const events = [];
+  bridge.subscribe((ev) => events.push(ev));
+  const [one, two] = await Promise.all([
+    bridge.call("session.view", { session_id: "s1" }),
+    bridge.blockCall("com.superlogical.terminal", "size", { session_id: "s1", block_id: "b1" }),
+  ]);
+  assert.deepEqual([one, two], [{ n: 1 }, { n: 2 }]);
+  assert.deepEqual(
+    held.map(({ id, ...rest }) => rest),
+    [
+      { method: "session.view", params: { session_id: "s1" } },
+      { block: "com.superlogical.terminal", method: "size", params: { session_id: "s1", block_id: "b1" } },
+    ],
+  );
+  peers[0].send({ type: "active_window_changed", session_id: "s1", window_id: "w2" });
+  await until(() => events.length === 1, "the event");
+  assert.deepEqual(events, [{ type: "active_window_changed", session_id: "s1", window_id: "w2" }]);
+});
+
+test("a request fails at once while the bridge is down, and after a few seconds without a reply", async (t) => {
+  const closed = cc.bridgeConnection({ start: peerBridge().start, timers: fakeClock() });
+  // Not open yet: no bridge, so no waiting.
+  await assert.rejects(closed.call("session.list"), /bridge is not running/);
+
+  const { bridge, clock } = await openBridge(t, () => null);
+  let failed = null;
+  bridge.call("session.list").catch((err) => (failed = err));
+  await until(() => true);
+  clock.tick(2999);
+  await until(() => true);
+  assert.equal(failed, null);
+  clock.tick(1);
+  await until(() => failed, "the timeout");
+  assert.match(failed.message, /no answer from Rex/);
+});
+
+test("requests in flight fail when the bridge dies, and a late reply is ignored", async (t) => {
+  const { bridge, peers } = await openBridge(t, () => null);
+  const asked = bridge.call("session.view", { session_id: "s1" });
+  await until(() => peers[0].got.some((m) => m.id !== undefined), "the request");
+  peers[0].die();
+  await assert.rejects(asked, /bridge stopped/);
+  assert.equal(bridge.up, false);
+  await assert.rejects(bridge.call("session.list"), /bridge is not running/);
+});
+
+test("the bridge starts again 5 seconds after it stops", async (t) => {
+  const { bridge, clock, peers } = await openBridge(t);
+  peers[0].die();
+  await until(() => !bridge.up, "the bridge to stop");
+  await until(() => true);
+  clock.tick(4999);
+  assert.equal(peers.length, 1);
+  clock.tick(1);
+  assert.equal(peers.length, 2);
+  await until(() => bridge.up, "the new bridge");
+  assert.equal((await bridge.call("session.list")).echo.method, "session.list");
+  assert.equal(bridge.off, "");
+});
+
+test("a bridge that cannot run turns the Rex features off, says why, and is not started again", async (t) => {
+  const clock = fakeClock();
+  let starts = 0;
+  // No nc with -U: the bridge ends without connecting, and says why.
+  const start = () => {
+    starts += 1;
+    return { stop() {}, exited: Promise.resolve({ fail: "nc -U failed: nc: invalid option -- U" }) };
+  };
+  const changes = [];
+  const bridge = cc.bridgeConnection({ start, timers: clock, onChange: () => changes.push(bridge.off) });
+  t.after(() => bridge.close());
+  // Open resolves once the bridge has failed.
+  await bridge.open();
+  assert.equal(bridge.off, "nc -U failed: nc: invalid option -- U");
+  assert.deepEqual(changes, ["nc -U failed: nc: invalid option -- U"]);
+  await assert.rejects(bridge.call("session.list"), /nc -U failed/);
+  clock.tick(60000);
+  assert.equal(starts, 1);
+});
+
+test("a bridge that fails after an earlier one connected starts again in 5 seconds, and the Rex features stay on", async (t) => {
+  const clock = fakeClock();
+  const { start: startPeer, peers } = peerBridge();
+  let starts = 0;
+  // The second bridge ends without connecting, and says why.
+  const start = (sock) => {
+    starts += 1;
+    if (starts === 2) return { stop() {}, exited: Promise.resolve({ fail: "nc -U ended without connecting" }) };
+    return startPeer(sock);
+  };
+  const changes = [];
+  const bridge = cc.bridgeConnection({ start, timers: clock, onChange: () => changes.push(bridge.off) });
+  t.after(() => bridge.close());
+  await bridge.open();
+  peers[0].die();
+  await until(() => !bridge.up, "the bridge to stop");
+  await until(() => true);
+  clock.tick(5000);
+  assert.equal(starts, 2);
+  await until(() => clock.pending === 1, "the next restart");
+  assert.equal(bridge.off, "");
+  assert.deepEqual(changes, []);
+  clock.tick(5000);
+  assert.equal(starts, 3);
+  await until(() => bridge.up, "the third bridge");
+  assert.equal((await bridge.call("session.list")).echo.method, "session.list");
+});
+
+test("a bridge that starts again connects even after the socket file was deleted", async (t) => {
+  const { bridge, clock, peers } = await openBridge(t);
+  const sock = peers[0].sock;
+  // The OS cleans its temp folder under a list that has run for days.
+  fs.unlinkSync(sock);
+  peers[0].die();
+  await until(() => !bridge.up, "the bridge to stop");
+  await until(() => true);
+  clock.tick(5000);
+  await until(() => bridge.up, "the new bridge");
+  assert.equal(peers.at(-1).sock, sock);
+  assert.ok(fs.statSync(sock).isSocket());
+  assert.equal(fs.statSync(sock).mode & 0o077, 0);
+  assert.equal((await bridge.call("session.list")).echo.method, "session.list");
+  assert.equal(bridge.off, "");
+});
+
+test("the socket is in the OS temp folder, one per connection, and goes when the connection closes", async () => {
+  const { start, peers } = peerBridge();
+  const one = cc.bridgeConnection({ start, timers: fakeClock() });
+  const two = cc.bridgeConnection({ start, timers: fakeClock() });
+  await one.open();
+  await two.open();
+  await until(() => peers.length === 2);
+  const [a, b] = peers.map((p) => p.sock);
+  assert.notEqual(a, b);
+  for (const sock of [a, b]) {
+    assert.equal(path.dirname(sock), os.tmpdir().replace(/\/$/, ""));
+    assert.ok(sock.length < 104, sock);
+    assert.ok(fs.statSync(sock).isSocket());
+    // Only you can connect to it.
+    assert.equal(fs.statSync(sock).mode & 0o077, 0);
+  }
+  one.close();
+  two.close();
+  assert.equal(fs.existsSync(a), false);
+  assert.equal(fs.existsSync(b), false);
+});
+
+// ---------------------------------------------------------------------------
+// The Rex port, against an in-memory bridge. The bridge answers the raw Rex
+// calls from a made-up layout, records what the port sent, in order, and
+// emits Rex events.
+// ---------------------------------------------------------------------------
+
+// A tab as session.view gives it, from its panes as [id, x, y, w, h] in
+// fractions of the tab. Each pane is a terminal with the label "shell",
+// unless a sixth item gives other fields of its block.
+function tabOf(window_id, panes, extra = {}) {
+  const leaf = ([block_id, x, y, w, h]) => ({ block_id, rect: [x, y, w, h] });
+  const chain = (rest) => (rest.length === 1 ? leaf(rest[0]) : { rect: [0, 0, 1, 1], split: { before: leaf(rest[0]), after: chain(rest.slice(1)) } });
+  const block = ([block_id, , , , , fields]) => ({ block_id, label: "shell", creator_name: "com.superlogical.terminal", host_id: "h1", ...fields });
+  return {
+    window_id,
+    focused_block_id: panes[0][0],
+    layers: [{ kind: "tiled", blocks: panes.map(block), layout: chain(panes) }],
+    ...extra,
+  };
+}
+
+// Lua has one kind of table, so an empty array comes through the bridge as
+// {}. The fake does the same, so that the port copes with it.
+function asLua(value) {
+  if (Array.isArray(value)) return value.length ? value.map(asLua) : {};
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, asLua(v)]));
+  return value;
+}
+
+// The list is "me". Session s1 has three tabs: w1 with your pane a and the
+// list, w2 with b on the left and c over d on the right, and w3 with e.
+// Session s2 has one tab with z.
+function layout() {
+  return {
+    s1: {
+      active_window_id: "w1",
+      windows: [
+        tabOf("w1", [["a", 0, 0, 0.6, 1], ["me", 0.6, 0, 0.4, 1]], { focused_block_id: "me" }),
+        tabOf("w2", [["b", 0, 0, 0.5, 1], ["c", 0.5, 0, 0.5, 0.5], ["d", 0.5, 0.5, 0.5, 0.5]], { focused_block_id: "d" }),
+        tabOf("w3", [["e", 0, 0, 1, 1]]),
+      ],
+    },
+    s2: { active_window_id: "w9", windows: [tabOf("w9", [["z", 0, 0, 1, 1]])] },
+  };
+}
+
+// The calls that only read.
+const READS = ["session.list", "session.view", "server.status", "client.list", "size", "process", "program_status", "title"];
+
+// `panes` gives, by block ID, what a terminal's `process`, `program_status`
+// and `title` answer; a pane it does not name runs a shell. `fails(name,
+// params)` says which calls fail.
+function memoryBridge({ sessions = layout(), sizes = {}, panes = {}, clients = [], host_id = "h1", fails = () => false } = {}) {
+  const sent = [];
+  const answer = (name, params) => {
+    sent.push([name, params]);
+    if (fails(name, params)) return Promise.reject(new Error(`${name} failed`));
+    if (name === "session.list") return { sessions: Object.keys(sessions).map((session_id) => ({ session_id, label: sessions[session_id].label })) };
+    if (name === "session.view") {
+      const s = sessions[params.session_id];
+      if (!s) return Promise.reject(new Error("no such session"));
+      return { session_id: params.session_id, ...structuredClone(s) };
+    }
+    if (name === "server.status") return { host_id };
+    if (name === "size") return sizes[params.block_id] || { columns: 80, desired: [] };
+    if (name === "process") return panes[params.block_id]?.process || { foreground: { pid: 100, name: "zsh", argv0: "-zsh", cwd: "/home/ann" } };
+    if (name === "program_status") return panes[params.block_id]?.program_status || { records: [] };
+    if (name === "title") return { title: panes[params.block_id]?.title || "" };
+    if (name === "client.list") return { clients };
+    if (name === "session.new_split") return { block_id: "new" };
+    return {};
+  };
+  const listeners = [];
+  return {
+    sessions,
+    sent,
+    // What the port changed: the calls without the reads.
+    get changes() {
+      return sent.filter(([name]) => !READS.includes(name));
+    },
+    call: async (method, params) => asLua(await answer(method, params)),
+    blockCall: async (flavor, method, params) => {
+      assert.equal(flavor, "com.superlogical.terminal");
+      return asLua(await answer(method, params));
+    },
+    subscribe: (fn) => listeners.push(fn),
+    emit: (ev) => Promise.all(listeners.map((fn) => fn(ev))),
+    // You go to tab `window_id`: Rex makes it active, then says so.
+    switchTo(session_id, window_id) {
+      sessions[session_id].active_window_id = window_id;
+      return this.emit({ type: "active_window_changed", session_id, window_id });
+    },
+    off: "",
+  };
+}
+
+// A store that remembers in memory.
+function memoryStore(values = {}) {
+  return { recall: (name, fallback) => values[name] ?? fallback, remember: (name, value) => (values[name] = value), values };
+}
+
+function portOf(bridge, options = {}) {
+  return cc.rexPort({ bridge, ownPane: "me", store: memoryStore({ width: 40 }), timers: fakeClock(), ...options });
+}
+
+test("on a tab switch the list moves to the right edge of the new tab at its width, and gives the focus back", async () => {
+  const bridge = memoryBridge({ sizes: { c: { columns: 160, desired: [{}] } } });
+  const tabs = [];
+  portOf(bridge, { onTab: (id) => tabs.push(id) });
+  bridge.sent.length = 0;
+  // You go to w2: the list is still in w1.
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(bridge.sent, [
+    ["session.view", { session_id: "s1" }],
+    // c is the top pane at the right edge of w2.
+    ["size", { session_id: "s1", block_id: "c" }],
+    ["session.move_block", { session_id: "s1", block_id: "me", anchor_block_id: "c", direction: "horizontal", side: "after", ratio: 0.75 }],
+    // The list had the focus in w1, so d, the pane you used last in w2, gets it back.
+    ["session.focus_block", { session_id: "s1", block_id: "d" }],
+  ]);
+  // Then the list selects the PR of the new tab.
+  assert.deepEqual(tabs, ["w2"]);
+});
+
+test("the focus stays where it is when the list did not have it, and the default width is used when none is known", async () => {
+  const bridge = memoryBridge();
+  bridge.sessions.s1.windows[0].focused_block_id = "a";
+  portOf(bridge, { store: memoryStore() });
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(bridge.changes, [
+    ["session.move_block", { session_id: "s1", block_id: "me", anchor_block_id: "c", direction: "horizontal", side: "after", ratio: 0.62 }],
+  ]);
+});
+
+test("with follow off the list stays in its tab, and a config change applies without a restart", async () => {
+  const bridge = memoryBridge();
+  const cfg = { follow: false };
+  const tabs = [];
+  portOf(bridge, { follow: () => cfg.follow, onTab: (id) => tabs.push(id) });
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(bridge.changes, []);
+  // The tab switch still selects the PR of the tab.
+  assert.deepEqual(tabs, ["w2"]);
+  cfg.follow = true;
+  await bridge.switchTo("s1", "w3");
+  assert.deepEqual(
+    bridge.changes.map(([name, p]) => [name, p.anchor_block_id || p.block_id]),
+    [
+      ["session.move_block", "e"],
+      ["session.focus_block", "e"],
+    ],
+  );
+});
+
+test("a tab switch in the tab of the list, or in a session without the list, moves nothing", async () => {
+  const bridge = memoryBridge();
+  const tabs = [];
+  portOf(bridge, { onTab: (id) => tabs.push(id) });
+  await bridge.switchTo("s1", "w1");
+  await bridge.switchTo("s2", "w9");
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(tabs, ["w1", "w9"]);
+});
+
+// Four tabs, the list alone in w3, which you are in.
+function aloneLayout() {
+  return {
+    s1: {
+      active_window_id: "w3",
+      windows: [tabOf("w1", [["a", 0, 0, 1, 1]]), tabOf("w2", [["b", 0, 0, 1, 1]]), tabOf("w3", [["me", 0, 0, 1, 1]]), tabOf("w4", [["f", 0, 0, 1, 1]])],
+    },
+  };
+}
+
+// Lets the port's queued work run: the in-memory bridge answers at once.
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("when the list is left alone in a tab it takes you to the tab you were in before, after a burst of changes", async () => {
+  const bridge = memoryBridge({ sessions: aloneLayout() });
+  const clock = fakeClock();
+  portOf(bridge, { timers: clock });
+  // You were in w2, then w1, then w3, where your last pane exits.
+  for (const w of ["w2", "w1", "w3"]) await bridge.switchTo("s1", w);
+  bridge.sent.length = 0;
+  for (let i = 0; i < 3; i++) await bridge.emit({ type: "session_view_changed", session_id: "s1" });
+  clock.tick(199);
+  await settle();
+  assert.deepEqual(bridge.sent, []);
+  clock.tick(1);
+  await settle();
+  // One look after the burst, and the most recent other tab.
+  assert.deepEqual(bridge.sent, [
+    ["session.view", { session_id: "s1" }],
+    ["session.focus_window", { session_id: "s1", window_id: "w1" }],
+  ]);
+});
+
+test("a lone list goes to the tab before it with no history, then to the one after, and waits a second before it leaves again", async () => {
+  const clock = fakeClock();
+  const bridge = memoryBridge({ sessions: aloneLayout() });
+  portOf(bridge, { timers: clock });
+  const leave = async () => {
+    await bridge.emit({ type: "session_view_changed", session_id: "s1" });
+    clock.tick(200);
+    await settle();
+    return bridge.changes.map(([, p]) => p.window_id);
+  };
+  assert.deepEqual(await leave(), ["w2"]);
+  bridge.sent.length = 0;
+  // Within the cooldown: nothing.
+  assert.deepEqual(await leave(), []);
+  bridge.sent.length = 0;
+  clock.tick(1000);
+  // The list is first: the tab after it.
+  bridge.sessions.s1.windows.splice(2, 1);
+  bridge.sessions.s1.windows.unshift(tabOf("w3", [["me", 0, 0, 1, 1]]));
+  assert.deepEqual(await leave(), ["w1"]);
+});
+
+test("a list that shares its tab, is in a tab you are not in, or does not follow, stays", async () => {
+  const clock = fakeClock();
+  const cfg = { follow: true };
+  const shared = memoryBridge();
+  shared.sessions.s1.active_window_id = "w1";
+  portOf(shared, { timers: clock });
+  const elsewhere = memoryBridge({ sessions: aloneLayout() });
+  elsewhere.sessions.s1.active_window_id = "w4";
+  portOf(elsewhere, { timers: clock });
+  const off = memoryBridge({ sessions: aloneLayout() });
+  portOf(off, { timers: clock, follow: () => cfg.follow });
+  cfg.follow = false;
+  for (const b of [shared, elsewhere, off]) await b.emit({ type: "session_view_changed", session_id: "s1" });
+  clock.tick(200);
+  await settle();
+  for (const b of [shared, elsewhere, off]) assert.deepEqual(b.changes, []);
+});
+
+test("the list's own session is the session with its pane, asked again each time", async () => {
+  const bridge = memoryBridge();
+  const port = portOf(bridge);
+  assert.equal(await port.ownSession(), "s1");
+  // Its tab moved to s2: the pane keeps its ID.
+  const [w1] = bridge.sessions.s1.windows.splice(0, 1);
+  bridge.sessions.s2.windows.push(w1);
+  assert.equal(await port.ownSession(), "s2");
+  bridge.sessions.s2.windows.pop();
+  assert.equal(await port.ownSession(), "");
+});
+
+test("showing a tab of the list's session moves the list there first, then shows the tab", async () => {
+  const bridge = memoryBridge({ sizes: { c: { columns: 160, desired: [{}] } } });
+  const port = portOf(bridge);
+  assert.equal(await port.showTab({ session_id: "s1", window_id: "w2" }), true);
+  assert.deepEqual(bridge.changes, [
+    ["session.move_block", { session_id: "s1", block_id: "me", anchor_block_id: "c", direction: "horizontal", side: "after", ratio: 0.75 }],
+    ["session.focus_block", { session_id: "s1", block_id: "d" }],
+    // The move can make the tab active already. This makes sure of it.
+    ["session.focus_window", { session_id: "s1", window_id: "w2" }],
+  ]);
+  // With follow off, only the tab shows. A tab that is gone shows nothing.
+  const still = memoryBridge();
+  const stay = portOf(still, { follow: () => false });
+  assert.equal(await stay.showTab({ session_id: "s1", window_id: "w2" }), true);
+  assert.equal(await stay.showTab({ session_id: "s1", window_id: "w7" }), false);
+  assert.deepEqual(still.changes, [["session.focus_window", { session_id: "s1", window_id: "w2" }]]);
+});
+
+test("showing a tab of another session asks the Rex app that shows the list's session, and nothing else", async () => {
+  const app = (id, sessions, extra = {}) => ({ client_id: id, info: { kind: "app" }, connection_state: "connected", session_ids: sessions, ...extra });
+  const clients = [
+    { client_id: "cli", info: { kind: "cli" }, connection_state: "connected", session_ids: ["s1"] },
+    app("lost", ["s1"], { connection_state: "lost" }),
+    app("other", ["s2"]),
+    app("mine", ["s1"]),
+  ];
+  const bridge = memoryBridge({ clients });
+  const tab = { session_id: "s2", window_id: "w9" };
+  assert.equal(await portOf(bridge).showTab(tab), true);
+  assert.deepEqual(bridge.changes, [
+    ["client.perform", { client_id: "mine", action: "session.select", args: { session_id: "s2", window_id: "w9" } }],
+  ]);
+  // No app shows the list: a change there could move the view of somebody else.
+  const alone = memoryBridge({ clients: clients.slice(0, 3) });
+  assert.equal(await portOf(alone).showTab(tab), false);
+  assert.deepEqual(alone.changes, []);
+});
+
+test("the list notes its width only when it shares its tab, the tab is not zoomed, and an app shows it", async () => {
+  const shown = { me: { columns: 72, desired: [{ client_id: "app" }] } };
+  const cases = [
+    // [what, sessions, sizes, remembered]
+    ["shared and shown", layout(), shown, 72],
+    ["not shown by an app", layout(), { me: { columns: 80, desired: [] } }, undefined],
+    ["zoomed", (() => {
+      const l = layout();
+      l.s1.windows[0].zoomed_block_id = "me";
+      return l;
+    })(), shown, undefined],
+    ["alone", aloneLayout(), shown, undefined],
+  ];
+  for (const [what, sessions, sizes, remembered] of cases) {
+    const store = memoryStore();
+    const bridge = memoryBridge({ sessions, sizes });
+    await portOf(bridge, { store }).noteWidth();
+    assert.equal(store.values.width, remembered, what);
+  }
+});
+
+// The snapshot as JSON gives it: without the fields that Rex did not give.
+const asJson = (value) => JSON.parse(JSON.stringify(value));
+
+test("the snapshot has every session, tab and pane, with the folder, program, title, width and place of each terminal", async () => {
+  const sessions = {
+    s1: {
+      label: "work",
+      active_window_id: "w2",
+      windows: [
+        tabOf("w1", [["a", 0, 0, 0.5, 1], ["web", 0.5, 0, 0.5, 1, { label: "docs", creator_name: "com.example.web" }]], { label: "api", zoomed_block_id: "a" }),
+        tabOf("w2", [["b", 0, 0, 1, 1]], { label: "" }),
+      ],
+    },
+  };
+  // A floating pane over the first tab.
+  sessions.s1.windows[0].layers.push({ kind: "floating", blocks: [{ block_id: "f", label: "shell", creator_name: "com.superlogical.terminal", host_id: "h1" }] });
+  const bridge = memoryBridge({
+    sessions,
+    sizes: { a: { columns: 120, desired: [] } },
+    panes: { a: { process: { foreground: { pid: 7, name: "node", argv0: "node", cwd: "/src/api" } }, title: "npm test" } },
+  });
+  const snap = await portOf(bridge).snapshot();
+  const shell = { cwd: "/home/ann", pid: 100, agent: "", title: "", columns: 80 };
+  assert.deepEqual(asJson(snap), {
+    host_id: "h1",
+    sessions: [
+      {
+        session_id: "s1",
+        label: "work",
+        active_window_id: "w2",
+        windows: [
+          {
+            window_id: "w1",
+            label: "api",
+            number: 1,
+            focused_block_id: "a",
+            zoomed_block_id: "a",
+            blocks: [
+              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", title: "npm test", columns: 120 },
+              // Only a terminal has a folder and a program.
+              { block_id: "web", label: "docs", layer: "tiled", rect: [0.5, 0, 0.5, 1], terminal: false, host_id: "h1" },
+              // A floating pane has no place in the tiled layout.
+              { block_id: "f", label: "shell", layer: "floating", terminal: true, host_id: "h1", ...shell },
+            ],
+          },
+          {
+            window_id: "w2",
+            label: "",
+            number: 2,
+            focused_block_id: "b",
+            blocks: [{ block_id: "b", label: "shell", layer: "tiled", rect: [0, 0, 1, 1], terminal: true, host_id: "h1", ...shell }],
+          },
+        ],
+      },
+    ],
+  });
+  // It only reads.
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("the agent of a pane comes from its newest Program Status record of an agent, or else from the name of its program", async () => {
+  const record = (app, updated_at, pid, extra = {}) => ({ app, updated_at, owner: { pid }, ...extra });
+  const shell = { pid: 100, name: "zsh", argv0: "-zsh", cwd: "/w" };
+  // [what, process foreground, Program Status records, agent, agent_pid]
+  const cases = [
+    ["a record wins over the program name", { pid: 9, name: "codex", argv0: "codex" }, [record("claude-code", "2026-12-14T10:00:00Z", 7)], "claude", 7],
+    [
+      "the newest record wins",
+      shell,
+      [record("claude-code", "2026-12-14T10:00:00Z", 1), record("codex-cli", "2026-12-14T11:00:00Z", 2), record("gemini-cli", "2026-12-14T09:00:00Z", 3)],
+      "codex",
+      2,
+    ],
+    ["the app a record runs for counts", shell, [record("node", "2026-12-14T10:00:00Z", 4, { effective_app: "gemini-cli" })], "gemini", 4],
+    ["a record of a program that is no agent does not count", shell, [record("npm", "2026-12-14T10:00:00Z", 5)], "", undefined],
+    // Claude Code runs under the name of its version.
+    ["the name it was started with", { pid: 11, name: "2.1.347", argv0: "/Users/ann/.local/bin/claude", invoked_path: "/Users/ann/.local/bin/claude" }, [], "claude", 11],
+    ["a login shell's dash does not hide it", { pid: 12, name: "x", argv0: "-aider" }, [], "aider", 12],
+    ["the path it was started from", { pid: 13, name: "x", argv0: "x", invoked_path: "/opt/bin/goose" }, [], "goose", 13],
+    ["the name of the process", { pid: 14, name: "opencode", argv0: "/usr/bin/env" }, [], "opencode", 14],
+    ["a shell is no agent", shell, [], "", undefined],
+    ["a pane with no program in front is no agent", undefined, [], "", undefined],
+  ];
+  const panes = {};
+  const ids = cases.map((_, i) => `p${i}`);
+  cases.forEach(([, foreground, records], i) => (panes[ids[i]] = { process: { foreground }, program_status: { records } }));
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", ids.map((id, i) => [id, i / ids.length, 0, 1 / ids.length, 1]))] } };
+  const snap = await portOf(memoryBridge({ sessions, panes })).snapshot();
+  const blocks = snap.sessions[0].windows[0].blocks;
+  cases.forEach(([what, , , agent, pid], i) => assert.deepEqual([blocks[i].agent, blocks[i].agent_pid], [agent, pid], what));
+});
+
+test("a remote pane keeps the host of its block, so the tab lookups skip its folder", async () => {
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", [["here", 0, 0, 0.5, 1], ["there", 0.5, 0, 0.5, 1, { host_id: "h2" }]])] } };
+  const snap = await portOf(memoryBridge({ sessions, host_id: "h1" })).snapshot();
+  assert.deepEqual(
+    cc.panesOf(snap).map((p) => [p.block_id, p.remote]),
+    [
+      ["here", false],
+      ["there", true],
+    ],
+  );
+});
+
+test("the snapshot leaves out a session it cannot read, and the fields of a call that fails", async () => {
+  const bridge = memoryBridge({ fails: (name, params) => (name === "session.view" && params.session_id === "s2") || name === "process" });
+  const snap = await portOf(bridge).snapshot();
+  assert.deepEqual(
+    snap.sessions.map((s) => s.session_id),
+    ["s1"],
+  );
+  const a = snap.sessions[0].windows[0].blocks[0];
+  assert.deepEqual([a.block_id, a.cwd, a.pid, a.agent, a.columns], ["a", "", undefined, "", 80]);
+});
+
+// --open, through the port. No list runs yet. Session s1 has w1 with a, and
+// w2, the active tab, with b on the left and c over d on the right. Session
+// s2 has w9 with z.
+function openLayout() {
+  return {
+    s1: {
+      active_window_id: "w2",
+      windows: [tabOf("w1", [["a", 0, 0, 1, 1]]), tabOf("w2", [["b", 0, 0, 0.5, 1], ["c", 0.5, 0, 0.5, 0.5], ["d", 0.5, 0.5, 0.5, 0.5]], { focused_block_id: "d" })],
+    },
+    s2: { active_window_id: "w9", windows: [tabOf("w9", [["z", 0, 0, 1, 1]])] },
+  };
+}
+
+// The pane that --open asks for: its command, folder and environment.
+const LIST_PANE = { command: ["/usr/bin/node", "/cc/command-center.js"], cwd: "/home/ann", env: { COMMAND_CENTER_DEMO: "0" } };
+
+// What --open sends to open the list beside `anchor`.
+const newSplit = (session_id, anchor_id, ratio) => [
+  "session.new_split",
+  {
+    session_id,
+    anchor_id,
+    direction: "horizontal",
+    side: "after",
+    ratio,
+    focus: true,
+    layout: { block: { flavor: "com.superlogical.terminal.shell", label: "Command Center", options: LIST_PANE } },
+  },
+];
+
+test("open puts the list at the right edge of the tab of the pane you asked from, at its width or the default one", async () => {
+  const bridge = memoryBridge({ sessions: openLayout(), sizes: { c: { columns: 160, desired: [{}] } } });
+  // You asked from b: c is the top pane at the right edge of its tab.
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [newSplit("s1", "c", 0.75)]);
+  // A width that nobody gave yet.
+  const fresh = memoryBridge({ sessions: openLayout(), sizes: { a: { columns: 160, desired: [{}] } } });
+  assert.equal(await portOf(fresh, { store: memoryStore() }).open("a", LIST_PANE), "");
+  assert.deepEqual(fresh.changes, [newSplit("s1", "a", 0.62)]);
+});
+
+test("open without a pane to open beside uses the focused pane of the active tab of the first session", async () => {
+  const sizes = { c: { columns: 160, desired: [{}] } };
+  const bridge = memoryBridge({ sessions: openLayout(), sizes });
+  // d has the focus in w2, the active tab of s1. The list goes at the right edge of w2.
+  assert.equal(await portOf(bridge).open("", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [newSplit("s1", "c", 0.75)]);
+  // A session that Rex cannot read does not hide the pane in another one.
+  const second = memoryBridge({ sessions: openLayout(), fails: (name, p) => name === "session.view" && p.session_id === "s1" });
+  assert.equal(await portOf(second).open("z", LIST_PANE), "");
+  // z has 80 columns, and the list keeps its 40.
+  assert.deepEqual(second.changes, [newSplit("s2", "z", 0.5)]);
+});
+
+// A pane with the label of the list. Its program tells a live list from a
+// husk: Rex gives the script that node runs, never the full command line.
+const LIST = { label: "Command Center" };
+const liveList = { process: { foreground: { pid: 50, name: "node", argv0: "/usr/bin/node", script: "/home/ann/rex-command-center/command-center.js", cwd: "/home/ann" } } };
+const husk = { process: { foreground: { pid: 60, name: "zsh", argv0: "-zsh", cwd: "/home/ann" } } };
+
+test("open goes to the list when one runs in the session, and opens no second one", async () => {
+  const sessions = openLayout();
+  sessions.s1.windows[0] = tabOf("w1", [["a", 0, 0, 0.5, 1], ["cc", 0.5, 0, 0.5, 1, LIST]]);
+  // A husk in the tab you are in does not count as the list.
+  sessions.s1.windows[1] = tabOf("w2", [["b", 0, 0, 0.5, 1], ["h", 0.5, 0, 0.5, 1, LIST]]);
+  const bridge = memoryBridge({ sessions, panes: { cc: liveList, h: husk } });
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  // Its tab becomes the active tab.
+  assert.deepEqual(bridge.changes, [["session.focus_block", { session_id: "s1", block_id: "cc" }]]);
+});
+
+test("open closes the husks once the new list runs, and keeps them when Rex did not open it", async () => {
+  const withHusks = () => {
+    const sessions = openLayout();
+    sessions.s1.windows[0] = tabOf("w1", [["a", 0, 0, 0.5, 1], ["h1", 0.5, 0, 0.5, 1, LIST]]);
+    sessions.s1.windows.push(tabOf("w3", [["h2", 0, 0, 1, 1, LIST]]));
+    return sessions;
+  };
+  const sizes = { c: { columns: 160, desired: [{}] } };
+  const bridge = memoryBridge({ sessions: withHusks(), sizes, panes: { h1: husk, h2: husk } });
+  assert.equal(await portOf(bridge).open("b", LIST_PANE), "");
+  assert.deepEqual(bridge.changes, [
+    newSplit("s1", "c", 0.75),
+    ["block.close", { session_id: "s1", block_id: "h1" }],
+    ["block.close", { session_id: "s1", block_id: "h2" }],
+  ]);
+  // Without a new list, a husk is all you have of it.
+  const refused = memoryBridge({ sessions: withHusks(), sizes, panes: { h1: husk, h2: husk }, fails: (name) => name === "session.new_split" });
+  assert.equal(await portOf(refused).open("b", LIST_PANE), "Rex did not open the list: session.new_split failed");
+  assert.deepEqual(refused.changes, [newSplit("s1", "c", 0.75)]);
+});
+
+test("open fails cleanly, and says why, when it finds no pane or session, or Rex does not answer", async () => {
+  const cases = [
+    // [what, bridge, the pane you asked from, why]
+    ["a pane that is gone", memoryBridge({ sessions: openLayout() }), "gone", "cannot find a Rex pane to open the list beside"],
+    ["no session", memoryBridge({ sessions: {} }), "", "cannot find a Rex pane to open the list beside"],
+    ["Rex does not answer", memoryBridge({ fails: () => true }), "b", "cannot reach Rex: session.list failed"],
+    [
+      "Rex does not go to the list",
+      (() => {
+        const sessions = openLayout();
+        sessions.s1.windows[0] = tabOf("w1", [["cc", 0, 0, 1, 1, LIST]]);
+        return memoryBridge({ sessions, panes: { cc: liveList }, fails: (name) => name === "session.focus_block" });
+      })(),
+      "b",
+      "Rex did not go to the list: session.focus_block failed",
+    ],
+  ];
+  for (const [what, bridge, beside, why] of cases) {
+    assert.equal(await portOf(bridge).open(beside, LIST_PANE), why, what);
+    assert.deepEqual(
+      bridge.changes.filter(([name]) => name !== "session.focus_block"),
+      [],
+      what,
+    );
+  }
+});
+
+test("when Rex fails every call, the port does nothing, throws nothing, and still selects the PR of a tab", async () => {
+  const bridge = memoryBridge({ fails: () => true });
+  const store = memoryStore();
+  const tabs = [];
+  const port = portOf(bridge, { store, onTab: (id) => tabs.push(id) });
+  assert.equal(await port.ownSession(), "");
+  assert.equal(await port.showTab({ session_id: "s1", window_id: "w2" }), false);
+  await port.noteWidth();
+  assert.deepEqual(store.values, {});
+  assert.deepEqual(await port.snapshot(), { sessions: [] });
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(tabs, ["w2"]);
+});
+
+test("through a bridge that is down, the port answers at once", async () => {
+  const bridge = cc.bridgeConnection({ start: peerBridge().start, timers: fakeClock() });
+  const port = cc.rexPort({ bridge, ownPane: "me", store: memoryStore(), timers: fakeClock() });
+  const t0 = Date.now();
+  assert.equal(await port.showTab({ session_id: "s1", window_id: "w2" }), false);
+  assert.equal(await port.ownSession(), "");
+  assert.ok(Date.now() - t0 < 100);
+});
+
+test("a bridge that cannot run makes the port answer as no-Rex, and say why", async (t) => {
+  const start = () => ({ stop() {}, exited: Promise.resolve({ fail: "cannot run nc: no such file" }) });
+  let changed = 0;
+  const port = cc.rexPort({
+    bridge: cc.bridgeConnection({ start, timers: fakeClock(), onChange: () => (changed += 1) }),
+    ownPane: "me",
+    store: memoryStore(),
+  });
+  t.after(() => port.stop());
+  await port.start();
+  await until(() => port.off, "the bridge to fail");
+  assert.equal(port.off, "cannot run nc: no such file");
+  assert.equal(changed, 1);
+  assert.deepEqual(await port.snapshot(), { sessions: [] });
+});
+
+test("no-Rex answers with no session, no tab, no width and no snapshot", async () => {
+  const none = cc.noRex();
+  await none.start();
+  assert.equal(await none.ownSession(), "");
+  assert.equal(await none.showTab({ session_id: "s1", window_id: "w2" }), false);
+  assert.equal(await none.noteWidth(), undefined);
+  assert.deepEqual(await none.snapshot(), { sessions: [] });
+  assert.equal(none.off, "");
+  assert.equal(none.tabRepos, undefined);
+  none.stop();
+});
+
+test("with no-Rex the tab lookups find no tab and no repositories; demo's tab works on its made-up repository", async (t) => {
+  // A test runs outside Rex, so the list has no-Rex.
+  const pr = { number: 1, url: "u1", branch: "fix/x", repo: "acme/web" };
+  assert.equal(await cc.tabFor(pr), null);
+  assert.equal(await cc.prOfTab("w1"), null);
+  assert.deepEqual(await cc.reposOfTab(), []);
+  cc.useSettings(cc.settingsOf({ ...home, COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  assert.equal(await cc.tabFor(pr), null);
+  assert.deepEqual(await cc.reposOfTab(), ["acme/api-server"]);
+});
+
+test("demo mode and a list outside Rex get no-Rex, and start no bridge; a list in a Rex pane gets the bridge", async (t) => {
+  const started = [];
+  // A bridge that cannot run, so that start() does not wait for it.
+  const start = (sock) => {
+    started.push(sock);
+    return { stop() {}, exited: Promise.resolve({ fail: "no nc here" }) };
+  };
+  const options = { store: memoryStore(), start };
+  const demo = cc.rexFor(cc.settingsOf({ ...home, REX_BLOCK: "b-1", COMMAND_CENTER_DEMO: "1" }), options);
+  const outside = cc.rexFor(cc.settingsOf(home), options);
+  for (const port of [demo, outside]) {
+    await port.start();
+    assert.deepEqual(await port.snapshot(), { sessions: [] });
+  }
+  // Demo's made-up tab works on a made-up repository.
+  assert.deepEqual(demo.tabRepos, ["acme/api-server"]);
+  assert.equal(outside.tabRepos, undefined);
+  assert.deepEqual(started, []);
+  const inRex = cc.rexFor(cc.settingsOf({ ...home, REX_BLOCK: "b-1" }), options);
+  t.after(() => inRex.stop());
+  await inRex.start();
+  assert.equal(started.length, 1);
+  assert.equal(inRex.off, "no nc here");
+});
+
+// A `start` whose peer answers each request from the in-memory bridge `rex`.
+function peerOf(rex) {
+  return peerBridge((req, peer) => {
+    const asked = req.block ? rex.blockCall(req.block, req.method, req.params) : rex.call(req.method, req.params);
+    asked.then(
+      (result) => peer.send({ id: req.id, result }),
+      (err) => peer.send({ id: req.id, error: err.message }),
+    );
+  });
+}
+
+test("--open runs through a bridge of its own, which it closes when it is done", async () => {
+  const rex = memoryBridge({ sessions: openLayout(), sizes: { c: { columns: 160, desired: [{}] } } });
+  const { start, peers } = peerOf(rex);
+  const s = cc.settingsOf({ ...home, REX_BLOCK: "b" }, ["--open"]);
+  const why = await cc.openList(s, { store: memoryStore({ width: 40 }), pane: LIST_PANE, start });
+  assert.equal(why, "");
+  assert.deepEqual(rex.changes, [newSplit("s1", "c", 0.75)]);
+  assert.equal(peers.length, 1);
+  // The bridge and its socket are gone.
+  await until(() => peers[0].socket.destroyed, "the bridge to close");
+  assert.equal(fs.existsSync(peers[0].sock), false);
+});
+
+test("--open fails, and says why, when the bridge cannot run", async () => {
+  const start = () => ({ stop() {}, exited: Promise.resolve({ fail: "cannot run nc: no such file" }) });
+  const s = cc.settingsOf({ ...home, REX_BLOCK: "b" }, ["--open"]);
+  const why = await cc.openList(s, { store: memoryStore(), pane: LIST_PANE, start });
+  assert.equal(why, "cannot reach Rex: cannot run nc: no such file");
+});
+
+test("open does not wait for a bridge that neither connects nor ends", async (t) => {
+  const clock = fakeClock();
+  const bridge = cc.bridgeConnection({ start: () => ({ stop() {}, exited: new Promise(() => {}) }), timers: clock });
+  t.after(() => bridge.close());
+  let opened = false;
+  bridge.open().then(() => (opened = true));
+  await until(() => clock.pending === 1, "the wait");
+  clock.tick(3000);
+  await until(() => opened, "open");
+  assert.equal(bridge.up, false);
 });

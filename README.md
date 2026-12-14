@@ -22,6 +22,9 @@ pull request looks the same in a tab name and in the list.
 - Node.js 18 or later.
 - `git`.
 - The GitHub CLI, [`gh`](https://cli.github.com), logged in.
+- `nc` with `-U` (Unix sockets), for `open`, following and the tabs of PRs.
+  macOS has it. Without it, the list still lists, merges and approves PRs; see
+  [Without nc](#without-nc).
 
 You do not need npm packages or a build step.
 
@@ -58,7 +61,8 @@ Rex terminal:
 
 The list opens at the right edge of the tab you are in, at the width that you
 gave it last. If the list is open already, the command goes to it and does not
-open a second list.
+open a second list. If `open` cannot open the list, it says why and exits
+with status 1.
 
 These keys work in the list:
 
@@ -96,7 +100,7 @@ session, the list moves to the right edge of that tab, at the width that it
 had. Resize the list one time, and it keeps that width in each tab. The
 program of the list does not stop during the move, so nothing loads again.
 
-The move comes about 0.1 seconds after you switch tabs in the tab bar. So for
+The move comes some milliseconds after you switch tabs in the tab bar. So for
 a short time, you can see the new tab without the list. When you click a PR in
 the list, the list moves into the tab of the PR first, and then Rex shows that
 tab. So you do not see that tab without the list.
@@ -109,7 +113,19 @@ Rex closes the empty tab. This is what Rex does without the list.
 The list follows you only in its own session. If you go to another session,
 the list stays in its tab.
 
-Set `follow = false` to keep the list in the tab where you opened it.
+Set `follow = false` to keep the list in the tab where you opened it. A
+change of `follow` applies at the next refresh, without a new list.
+
+### Without nc
+
+The list reaches Rex through a small Rex script, the bridge, that talks to
+the list over a Unix socket with `nc -U`. If Rex cannot run `nc`, or its `nc`
+has no `-U`, the header says `Rex features off` and why. The list then works
+as it does outside Rex: it lists, merges and approves PRs, but it does not
+follow you, go to the tab of a PR or select the PR of a tab, and `f` shows all
+PRs. `open` cannot open the list at all: it says why and exits with status
+1. Install an `nc` with `-U` (the OpenBSD netcat has it) and open the list
+again.
 
 ## PRs and their tabs
 
@@ -132,7 +148,8 @@ These rules find the tab of a PR:
 - During a rebase, HEAD is detached. The branch of the rebase counts.
 - Claude Code can move a session into a worktree, but its process stays in
   the folder where it started. The list reads the real folder from the
-  transcript of the session.
+  transcript of the session, in `~/.claude`, or in `CLAUDE_CONFIG_DIR` if you
+  set it.
 - A tab in the session of the list wins over a tab in another session. In one
   session, a tab where an agent has the branch wins over a tab with only a
   shell.
@@ -158,8 +175,8 @@ branch is in the fork of the tab. When you go to another tab, the list looks
 again. A tab with no checkout shows all PRs, and the header says so.
 
 The list remembers the choice in
-`~/.local/state/rex/command-center/scope.json`, so a new list starts the same
-way.
+`~/.local/state/rex/command-center/scope.json` (under `XDG_STATE_HOME` if you
+set it), so a new list starts the same way.
 
 ## Merge and approve
 
@@ -312,8 +329,9 @@ PRs of these repositories do not use up any of the 50 results. GitHub ignores
 a name that matches no repository.
 
 The list reads the configuration file again at each refresh. So a change
-shows without a new list. To use another file, set `COMMAND_CENTER_CONFIG` to
-its path.
+shows without a new list. The file is `rex/command-center.toml` in
+`XDG_CONFIG_HOME` if you set it. To use another file, set
+`COMMAND_CENTER_CONFIG` to its path.
 
 ## How it works
 
@@ -327,30 +345,54 @@ its path.
   100 review threads.
 - **Offline or logged out.** The list keeps the last PRs that it got, and
   shows the error in its header.
-- **One Rex call for all panes.** [`lib/snapshot.lua`](lib/snapshot.lua) runs
-  with `rex do`. It reads each session, tab and pane, with the folder, the
-  agent and the width of each terminal. One process reads all of this, not one
-  `rex` command for each pane.
-- **Events.** While the list runs, it also runs
-  [`lib/follow.lua`](lib/follow.lua) with `rex do`. This script stays
-  connected to the Rex server and gets the events of the session of the list.
-  On a tab switch (`active_window_changed`), it moves the list, and it tells
-  the list to select the PR of the new tab. On a change of the layout
-  (`session_view_changed`), it looks for a list that is alone in a tab. If the
-  script stops, the list starts it again after 5 seconds.
-- **The move.** `follow.lua` moves the list with `session.move_block`, beside
-  the top pane at the right edge of the new tab. If the list had the focus,
-  the focus goes back to the pane that you used last in that tab. The script
-  does not start a process for each API call, so a move takes some
-  milliseconds.
+- **The snapshot.** To find the tab of a PR, the list reads each session,
+  tab and pane through the bridge, with the folder, the program, the title
+  and the width of each terminal. The agent of a pane comes from its Program
+  Status record (Claude Code, Codex and Gemini CLI write one), or else from
+  the name of the program in front. It asks for all panes at once, and Rex
+  answers each call in some milliseconds.
+- **The bridge.** While the list runs, it also runs
+  [`lib/bridge.lua`](lib/bridge.lua) with `rex do`. This script stays
+  connected to the Rex server. It talks to the list over a Unix socket in the
+  temp folder, one for each list, which the list removes when it exits. A Rex
+  script cannot read its input without stopping its events, so the script
+  runs `nc -U` and talks through it. The bridge sends the events of the
+  session of the list (`active_window_changed`, `session_view_changed`) and
+  runs the Rex calls that the list asks for. It decides nothing: the rules are
+  in the list, where the tests reach them. A call takes some milliseconds. A
+  call fails at once while the bridge is down, and after 3 seconds without an
+  answer. If the bridge stops (when the Rex server restarts, for example), the
+  list starts it again after 5 seconds.
+- **The move.** On a tab switch, the list moves itself with
+  `session.move_block`, beside the top pane at the right edge of the new tab,
+  and selects the PR of the new tab. If the list had the focus, the focus goes
+  back to the pane that you used last in that tab. On a change of the layout,
+  the list looks, 0.2 seconds after the last change, for a list that is alone
+  in a tab you are in. After it takes you out of such a tab, it waits a second
+  before it does that again.
 - **The width.** The list saves its width in columns in
-  `~/.local/state/rex/command-center/width.json`. It saves the width only when
-  it shares its tab, the tab is not zoomed, and a Rex app shows it. A terminal
-  that no app shows has 80 columns, and that is not your width.
+  `~/.local/state/rex/command-center/width.json` (under `XDG_STATE_HOME` if
+  you set it). It saves the width only when it shares its tab, the tab is not
+  zoomed, and a Rex app shows it. A terminal that no app shows has 80
+  columns, and that is not your width.
 - **Its own pane.** Rex sets `REX_BLOCK` in each terminal, and a block keeps
   its ID when it moves to another tab. So the list always knows its pane. The
-  pane has the label `Command Center`. `open` finds the list by this label and
-  by its process.
+  pane has the label `Command Center`.
+- **`open`.** `open` starts a bridge of its own, the same way the list does,
+  and stops it before it exits. It opens the list beside the pane where you
+  asked for it: the pane of the palette action (`block=ID`), the terminal
+  where you ran the command, or else the focused pane of the active tab. It
+  places the list as following does, so the list does not jump at the first
+  tab switch. It finds a list that runs by its label and by the script that
+  its node runs, which Rex gives for each terminal. A pane with the label
+  that runs anything else is a husk (see below).
+- **The environment.** The list reads its environment once, when it starts.
+  A pane that `open` starts gets the environment of the Rex server, not of
+  your shell. So `open` gives the new pane the rex command, demo mode, the
+  configuration file, the state folder and the Claude Code folder as your
+  shell has them. Then `once`, `open` and the list use the same files, also
+  when you set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `CLAUDE_CONFIG_DIR` only
+  in your shell.
 - **After a restart.** If Rex brings back the pane of the list as a shell with
   the label `Command Center`, `open` starts a new list and closes that shell.
 - **Short PATH.** The Rex server runs an action with a short `PATH`, such as
