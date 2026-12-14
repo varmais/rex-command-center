@@ -443,6 +443,12 @@ test("toPr reads the merge methods and the admin merge of a PR", () => {
   assert.deepEqual(pr.methods, ["squash", "rebase"]);
   assert.equal(pr.canAdmin, true);
   assert.deepEqual(cc.toPr({ number: 1, url: "u", repository: { nameWithOwner: "a/b" } }).methods, []);
+  const all = { nameWithOwner: "a/b", squashMergeAllowed: true, mergeCommitAllowed: true, rebaseMergeAllowed: true };
+  assert.deepEqual(cc.toPr({ number: 1, url: "u", repository: all }).methods, ["squash", "merge", "rebase"]);
+  assert.deepEqual(
+    cc.toPr({ number: 1, url: "u", repository: { ...all, squashMergeAllowed: false, rebaseMergeAllowed: false } }).methods,
+    ["merge"],
+  );
 });
 
 test("offersAdmin only when GitHub allows it and the PR is not ready", () => {

@@ -164,6 +164,8 @@ function loadConfig() {
 
 // The merge methods that `merge_method` takes, as `gh pr merge` names them.
 const MERGE_METHODS = ["squash", "merge", "rebase"];
+// The field of a repository that says whether it allows each method.
+const ALLOWED_FIELDS = { squash: "squashMergeAllowed", merge: "mergeCommitAllowed", rebase: "rebaseMergeAllowed" };
 
 // `viewer` says which PRs are by other people: their rows show the author,
 // and only their PRs can be approved. `issueCount` is the size of each search,
@@ -259,7 +261,7 @@ function toPr(node, section = "mine") {
     repo: oneLine(node.repository?.nameWithOwner),
     // The merge methods that the repository allows. [] when the search did
     // not say, and then `m` offers all three.
-    methods: MERGE_METHODS.filter((m) => node.repository?.[`${m === "merge" ? "mergeCommit" : m}MergeAllowed`] === true),
+    methods: MERGE_METHODS.filter((m) => node.repository?.[ALLOWED_FIELDS[m]] === true),
     // Where its commits are: the branch, in this repository or in a fork of
     // it. A click uses this to find the tab that works on the PR.
     branch: node.headRefName || "",
