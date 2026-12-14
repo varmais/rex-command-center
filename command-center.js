@@ -3,7 +3,9 @@
 // Command Center for Rex: a pane that lists the work you have in flight. For
 // now, that is your open pull requests and the pull requests that merged in
 // the last three hours, each marked the way rex-github-tabs marks a tab: 📝 approved, ✅ ❌ 🟡 for its checks, 🔀 for merge conflicts,
-// 💬 for review threads that nobody resolved, 🟣 when merged.
+// 💬 for review threads that nobody resolved, 🟣 when merged. Also ✋ when a
+// reviewer requested changes. The PRs that wait for your review come first,
+// in a section of their own.
 //
 // This is the Rex version of herdr-command-center. herdr has Spaces. Rex has
 // tabs, so the list goes to the tab that works on a PR, and it follows you
@@ -38,6 +40,8 @@ const CONFIG_PATH =
   join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "rex", "command-center.toml");
 const STATE_DIR = join(process.env.XDG_STATE_HOME || join(HOME, ".local", "state"), "rex", "command-center");
 const WIDTH_PATH = join(STATE_DIR, "width.json");
+// Whether the list shows all PRs or the PRs of the repo of your tab (`f`).
+const SCOPE_PATH = join(STATE_DIR, "scope.json");
 const SNAPSHOT_LUA = join(__dirname, "lib", "snapshot.lua");
 const TERMINAL_FLAVOR = "com.superlogical.terminal.shell";
 // The label of the block of the list. `--open` finds the list by it.
@@ -58,6 +62,11 @@ const DEFAULTS = {
   // works: add `org:acme`, or replace `is:open` with `merged:>=2026-10-01`.
   // Newest-updated first, unless the query has its own `sort:`.
   query: "is:pr is:open author:@me archived:false",
+  // The search for the PRs that wait for your review. They show in a section
+  // of their own, above your PRs. "" turns the section off.
+  review_query: "is:pr is:open review-requested:@me archived:false",
+  // The merge method that `m` offers first: "squash", "merge" or "rebase".
+  merge_method: "squash",
   // Repositories ("owner/name") whose PRs are never listed.
   exclude_repos: [],
   // List draft PRs (dimmed). false leaves them out.
@@ -119,6 +128,9 @@ function parseToml(text) {
 function makeConfig(user) {
   const cfg = { ...DEFAULTS, ...user };
   if (typeof cfg.query !== "string" || !cfg.query.trim()) cfg.query = DEFAULTS.query;
+  // "" is a real value: it turns the review section off.
+  cfg.review_query = typeof cfg.review_query === "string" ? cfg.review_query.trim() : DEFAULTS.review_query;
+  if (!MERGE_METHODS.includes(cfg.merge_method)) cfg.merge_method = DEFAULTS.merge_method;
   if (!Array.isArray(cfg.exclude_repos)) cfg.exclude_repos = [];
   cfg.show_drafts = cfg.show_drafts !== false;
   // 0 turns merged PRs off. So 0 must not change to the default, as a value
@@ -150,19 +162,33 @@ function loadConfig() {
 // number of PRs.
 // ---------------------------------------------------------------------------
 
-const SEARCH_QUERY = `query($q: String!, $merged: String!, $withMerged: Boolean!) {
-  open: search(query: $q, type: ISSUE, first: 50) { nodes { ...pr } }
-  merged: search(query: $merged, type: ISSUE, first: 50) @include(if: $withMerged) { nodes { ...pr } }
+// The merge methods that `merge_method` takes, as `gh pr merge` names them.
+const MERGE_METHODS = ["squash", "merge", "rebase"];
+// The field of a repository that says whether it allows each method.
+const ALLOWED_FIELDS = { squash: "squashMergeAllowed", merge: "mergeCommitAllowed", rebase: "rebaseMergeAllowed" };
+
+// `viewer` says which PRs are by other people: their rows show the author,
+// and only their PRs can be approved. `issueCount` is the size of each search,
+// not the number of PRs that came back, so the header can say what the 50 left
+// out.
+const SEARCH_QUERY = `query($q: String!, $merged: String!, $withMerged: Boolean!, $review: String!, $withReview: Boolean!) {
+  viewer { login }
+  open: search(query: $q, type: ISSUE, first: 50) { issueCount nodes { ...pr } }
+  merged: search(query: $merged, type: ISSUE, first: 50) @include(if: $withMerged) { issueCount nodes { ...pr } }
+  review: search(query: $review, type: ISSUE, first: 50) @include(if: $withReview) { issueCount nodes { ...pr } }
 }
 fragment pr on PullRequest {
-  number title url state isDraft mergeable reviewDecision updatedAt
-  repository { nameWithOwner }
-  headRefName headRepository { nameWithOwner }
+  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt viewerCanMergeAsAdmin
+  additions deletions changedFiles
+  author { login }
+  labels(first: 10) { nodes { name } }
+  repository { nameWithOwner squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed }
+  baseRefName headRefName headRepository { nameWithOwner }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
     ... on CheckRun { status conclusion }
     ... on StatusContext { state }
   } } } } } }
-  reviewThreads(first: 100) { nodes { isResolved } }
+  reviewThreads(first: 100) { totalCount nodes { isResolved } }
 }`;
 
 // The same marks as rex-github-tabs, so a PR reads the same in a tab name and
@@ -171,8 +197,10 @@ const CI_MARKS = { pass: "✅", fail: "❌", pending: "🟡" };
 // Shown instead of the CI mark when the PR has merge conflicts: you cannot
 // merge it until you fix them, whatever its checks say.
 const CONFLICT_MARK = "🔀";
-// From reviewDecision. Only approval has a mark.
-const REVIEW_MARKS = { APPROVED: "📝" };
+// From reviewDecision. "Review required" has no mark: it is the normal state
+// of a PR that waits, and a mark on each of them would hide the two that say
+// something.
+const REVIEW_MARKS = { APPROVED: "📝", CHANGES_REQUESTED: "✋" };
 // The PR has review threads that nobody resolved.
 const COMMENTS_MARK = "💬";
 // The only mark of a merged PR: its checks, conflicts and reviews do not
@@ -207,14 +235,33 @@ function ciState(checks) {
   return pending ? "pending" : "pass";
 }
 
-function toPr(node) {
+// `section` is the search that found the PR: "review" for the PRs that wait
+// for your review, "mine" for the PRs of `query`.
+function toPr(node, section = "mine") {
   const checks = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes;
   const threads = node.reviewThreads?.nodes || [];
   return {
+    section,
+    // GitHub gives no author for a deleted account, and calls it ghost.
+    author: oneLine(node.author?.login) || "ghost",
+    base: node.baseRefName || "",
+    additions: Number(node.additions) || 0,
+    deletions: Number(node.deletions) || 0,
+    files: Number(node.changedFiles) || 0,
+    labels: (node.labels?.nodes || []).map((l) => oneLine(l?.name)).filter(Boolean),
+    // CLEAN, BEHIND, BLOCKED, DIRTY, UNSTABLE, HAS_HOOKS, DRAFT or UNKNOWN.
+    mergeState: node.mergeStateStatus || "",
+    // You can merge it past the rules of its base branch: `gh pr merge --admin`.
+    canAdmin: node.viewerCanMergeAsAdmin === true,
+    // More threads than the first 100: the count below is a floor.
+    moreComments: (Number(node.reviewThreads?.totalCount) || 0) > threads.length,
     number: node.number,
     title: oneLine(node.title),
     url: node.url,
     repo: oneLine(node.repository?.nameWithOwner),
+    // The merge methods that the repository allows. [] when the search did
+    // not say, and then `m` offers all three.
+    methods: MERGE_METHODS.filter((m) => node.repository?.[ALLOWED_FIELDS[m]] === true),
     // Where its commits are: the branch, in this repository or in a fork of
     // it. A click uses this to find the tab that works on the PR.
     branch: node.headRefName || "",
@@ -292,6 +339,12 @@ function searchQuery(cfg) {
   return parts.join(" ");
 }
 
+// The search for the PRs that wait for your review, with the same excluded
+// repos and drafts as `query`. "" when the section is off.
+function reviewQuery(cfg) {
+  return cfg.review_query ? searchQuery({ ...cfg, query: cfg.review_query }) : "";
+}
+
 // The search for the PRs that merged recently: `query`, with "merged in the
 // last `merged_hours`" in place of "open". "" when merged PRs are off.
 function mergedQuery(cfg, now = Date.now()) {
@@ -308,36 +361,80 @@ function mergedQuery(cfg, now = Date.now()) {
 // already finds them in both searches: each PR shows one time. The merged PRs
 // go in among the open PRs, newest first. A query with its own `sort:` keeps
 // its order, with the merged PRs after the open PRs.
+//
+// The PRs that wait for your review come first, in their own section. A PR
+// that both searches find shows there, because it waits for you.
 function combinePrs(data, cfg) {
   const byUrl = new Map();
-  for (const node of [...(data?.open?.nodes || []), ...(data?.merged?.nodes || [])]) {
-    if (node?.number && !byUrl.has(node.url)) byUrl.set(node.url, toPr(node));
-  }
+  const add = (nodes, section) => {
+    for (const node of nodes) if (node?.number && !byUrl.has(node.url)) byUrl.set(node.url, toPr(node, section));
+  };
+  add(data?.review?.nodes || [], "review");
+  add([...(data?.open?.nodes || []), ...(data?.merged?.nodes || [])], "mine");
+  const viewer = String(data?.viewer?.login || "").toLowerCase();
   const prs = [...byUrl.values()];
-  if (!/\bsort:/.test(cfg.query)) prs.sort((a, b) => b.updatedAt - a.updatedAt);
-  return prs;
+  for (const pr of prs) pr.byOther = !!viewer && pr.author.toLowerCase() !== viewer;
+  const newest = (a, b) => b.updatedAt - a.updatedAt;
+  const review = prs.filter((pr) => pr.section === "review");
+  const mine = prs.filter((pr) => pr.section === "mine");
+  if (!/\bsort:/.test(cfg.review_query || "")) review.sort(newest);
+  if (!/\bsort:/.test(cfg.query)) mine.sort(newest);
+  return [...review, ...mine];
+}
+
+// How many PRs the searches found that the list does not show: each search
+// returns its first 50. Not exact when two searches find one PR, so the header
+// says "more", not a total.
+function hiddenCount(data) {
+  let hidden = 0;
+  for (const s of [data?.open, data?.merged, data?.review]) {
+    if (s) hidden += Math.max(0, (Number(s.issueCount) || 0) - (s.nodes || []).length);
+  }
+  return hidden;
 }
 
 // Made-up PRs in made-up repositories, with every mark, a draft, and ages
 // from minutes to weeks. Newest first, as the search returns them.
 function demoPrs() {
   const pr = (repo, number, title, minutes, extra) => ({
+    section: "mine",
     number,
     title,
     url: `https://github.com/${repo}/pull/${number}`,
     repo,
+    branch: title
+      .replace(/^[^:]*:\s*/, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, 28)
+      .replace(/^-+|-+$/g, ""),
+    base: "main",
+    author: "you",
+    byOther: false,
+    additions: (number * 37) % 400,
+    deletions: (number * 13) % 120,
+    files: 1 + (number % 9),
+    labels: [],
     draft: false,
     updatedAt: Date.now() - minutes * 60000,
     state: "OPEN",
     ci: "pass",
     mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    methods: [],
+    canAdmin: false,
     review: "",
     comments: 0,
+    moreComments: false,
     ...extra,
   });
+  const review = (repo, number, title, minutes, author, extra) =>
+    pr(repo, number, title, minutes, { section: "review", author, byOther: true, review: "REVIEW_REQUIRED", mergeState: "BLOCKED", ...extra });
   return [
+    review("acme/web-app", 1293, "feat(search): fuzzy-match customer names", 12, "maija", { labels: ["search"] }),
+    review("acme/infra", 90, "fix(dns): lower the TTL before the cutover", 140, "olli", { ci: "pending" }),
     pr("acme/api-server", 482, "feat(auth): rotate session tokens when a role changes", 6, { comments: 2 }),
-    pr("acme/api-server", 479, "fix(billing): round invoice totals per line item", 25, { ci: "fail" }),
+    pr("acme/api-server", 479, "fix(billing): round invoice totals per line item", 25, { ci: "fail", review: "CHANGES_REQUESTED", mergeState: "BLOCKED", labels: ["billing", "bug"], methods: ["squash", "rebase"], canAdmin: true }),
     pr("acme/web-app", 1290, "feat(dashboard): add a weekly usage chart", 48, { review: "APPROVED", comments: 1 }),
     pr("acme/api-server", 476, "chore(deps): bump the Go toolchain to 1.25", 52, { ci: "pending" }),
     pr("acme/web-app", 1288, "fix(auth): keep the session when a tab wakes from sleep", 75, { state: "MERGED" }),
@@ -352,9 +449,12 @@ function demoPrs() {
   ];
 }
 
+// { prs, hidden }: the PRs of the list, and how many the searches found
+// beyond the PRs that came back.
 async function fetchPrs(cfg) {
-  if (DEMO) return demoPrs();
+  if (DEMO) return { prs: demoPrs(), hidden: 0 };
   const merged = mergedQuery(cfg);
+  const review = reviewQuery(cfg);
   const r = await gh([
     "api",
     "graphql",
@@ -366,6 +466,10 @@ async function fetchPrs(cfg) {
     `merged=${merged}`,
     "-F",
     `withMerged=${!!merged}`,
+    "-f",
+    `review=${review}`,
+    "-F",
+    `withReview=${!!review}`,
   ]);
   let body;
   try {
@@ -375,18 +479,21 @@ async function fetchPrs(cfg) {
   }
   if (body.errors?.length) throw new Error(oneLine(body.errors[0].message));
   if (r.error) throw new Error(ghError(r));
-  return combinePrs(body.data, cfg);
+  return { prs: combinePrs(body.data, cfg), hidden: hiddenCount(body.data) };
 }
 
-// PRs grouped by repository, in the order that fetchPrs gave them: the repo
-// with the most recently updated PR comes first.
+// PRs grouped by section and repository, in the order that fetchPrs gave
+// them: in each section, the repo with the most recently updated PR comes
+// first.
 function groupByRepo(prs) {
   const groups = new Map();
   for (const pr of prs) {
-    if (!groups.has(pr.repo)) groups.set(pr.repo, []);
-    groups.get(pr.repo).push(pr);
+    const section = pr.section || "mine";
+    const key = `${section}\n${pr.repo}`;
+    if (!groups.has(key)) groups.set(key, { section, repo: pr.repo, prs: [] });
+    groups.get(key).prs.push(pr);
   }
-  return [...groups].map(([repo, items]) => ({ repo, prs: items }));
+  return [...groups.values()];
 }
 
 // ---------------------------------------------------------------------------
@@ -473,12 +580,27 @@ function clock(ms) {
 
 const AGE_WIDTH = 4; // "11mo"
 const MIN_WIDTH_FOR_AGE = 50;
+// The author column shows only on PRs by other people, and only when the
+// pane has room for it beside the title.
+const MIN_WIDTH_FOR_AUTHOR = 64;
+const AUTHOR_MAX = 14;
 
+const SECTION_TITLES = { review: "Review requested", mine: "Your pull requests" };
+
+// A section heading goes above each section, but only when there are PRs
+// that wait for your review. Without them, the list looks as it always did.
 function buildLines(groups) {
   const lines = [];
+  const headed = groups.some((g) => g.section === "review");
+  let section = null;
   let index = 0;
   for (const g of groups) {
     if (lines.length) lines.push({ kind: "gap" });
+    if (headed && g.section !== section) {
+      section = g.section;
+      const count = groups.filter((x) => x.section === section).reduce((n, x) => n + x.prs.length, 0);
+      lines.push({ kind: "section", title: SECTION_TITLES[section] || section, count });
+    }
     lines.push({ kind: "repo", repo: g.repo, count: g.prs.length });
     for (const pr of g.prs) lines.push({ kind: "pr", pr, index: index++ });
   }
@@ -486,15 +608,74 @@ function buildLines(groups) {
 }
 
 // The same for all rows, so that the columns line up: the mark columns that
-// a PR uses (a column that no PR uses is left out), and the width of the
-// widest #number.
+// a PR uses (a column that no PR uses is left out), the width of the widest
+// #number, and of the widest author of a PR by someone else.
 function columns(prs, w) {
   const marks = prs.map(prMarks);
+  const authors = prs.filter((pr) => pr.byOther).map((pr) => width(`@${pr.author}`));
   return {
     slots: ["review", "ci", "comments"].filter((k) => marks.some((m) => m[k])),
     numWidth: Math.max(0, ...prs.map((pr) => width(`#${pr.number}`))),
     age: w >= MIN_WIDTH_FOR_AGE,
+    author: w >= MIN_WIDTH_FOR_AUTHOR && authors.length ? Math.min(AUTHOR_MAX, Math.max(...authors)) : 0,
   };
+}
+
+function sectionLine(line, w) {
+  const title = fit(line.title.toUpperCase(), w - 1);
+  return ` ${bold(title)}${dim(` ${line.count}`)}`;
+}
+
+const REVIEW_WORDS = {
+  APPROVED: "approved",
+  CHANGES_REQUESTED: "changes requested",
+  REVIEW_REQUIRED: "review required",
+};
+
+// What mergeStateStatus says about the merge button. BLOCKED is most often a
+// review or a required check that the PR still waits for.
+function mergeWords(pr) {
+  switch (pr.mergeState) {
+    case "CLEAN":
+    case "HAS_HOOKS":
+      return "ready to merge";
+    case "UNSTABLE":
+      return "ready to merge, some checks failed";
+    case "BEHIND":
+      return `behind ${pr.base || "its base"}`;
+    case "BLOCKED":
+      return "blocked";
+    case "DIRTY":
+      return "merge conflicts";
+    default:
+      return "";
+  }
+}
+
+// One line about the selected PR, under the list:
+//   fix/login → main · +120 −30 · 4 files · @maija · review required · blocked · bug, ui
+function detailLine(pr) {
+  if (!pr) return "";
+  const parts = [];
+  if (pr.branch) parts.push(pr.base ? `${pr.branch} → ${pr.base}` : pr.branch);
+  parts.push(`+${pr.additions || 0} −${pr.deletions || 0}`);
+  if (pr.files) parts.push(`${pr.files} file${pr.files === 1 ? "" : "s"}`);
+  if (pr.author) parts.push(`@${pr.author}`);
+  if (pr.state === "MERGED") {
+    parts.push("merged");
+  } else if (pr.draft) {
+    parts.push("draft");
+  } else {
+    if (REVIEW_WORDS[pr.review]) parts.push(REVIEW_WORDS[pr.review]);
+    const merge = mergeWords(pr);
+    if (merge) parts.push(merge);
+    if (pr.comments) {
+      const n = `${pr.moreComments ? "at least " : ""}${pr.comments}`;
+      parts.push(`${n} unresolved thread${pr.comments === 1 && !pr.moreComments ? "" : "s"}`);
+    }
+  }
+  if (pr.labels?.length) parts.push(pr.labels.join(", "));
+  return parts.join(" · ");
 }
 
 function repoLine(line, w) {
@@ -512,18 +693,21 @@ function prLine(pr, cols, w, selected) {
   const marks = cols.slots.map((k) => pad(m[k], 2)).join(" ");
   const lead = `  ${marks}${marks ? " " : ""}`;
   const num = pad(`#${pr.number}`, cols.numWidth);
+  const who = cols.author ? ` ${pad(pr.byOther ? fit(`@${pr.author}`, cols.author) : "", cols.author)}` : "";
   const when = cols.age ? ` ${age(pr.updatedAt).padStart(AGE_WIDTH)}` : "";
-  const room = w - width(lead) - width(num) - 1 - width(when);
+  const tail = `${who}${when}`;
+  const room = w - width(lead) - width(num) - 1 - width(tail);
   const title = fit(pr.title, room);
   const gap = " ".repeat(Math.max(0, room - width(title)));
   const text = pr.draft ? dim(`${num} ${title}`) : `${num} ${title}`;
-  const row = `${lead}${text}${gap}${dim(when)}`;
+  const row = `${lead}${text}${gap}${dim(tail)}`;
   return selected ? inverse(row) : row;
 }
 
 function bodyLines(lines, cols, w, selected) {
   return lines.map((line) => {
     if (line.kind === "gap") return "";
+    if (line.kind === "section") return sectionLine(line, w);
     if (line.kind === "repo") return repoLine(line, w);
     return prLine(line.pr, cols, w, line.index === selected);
   });
@@ -536,7 +720,7 @@ function bodyLines(lines, cols, w, selected) {
 async function printOnce(cfg) {
   let prs;
   try {
-    prs = await fetchPrs(cfg);
+    ({ prs } = await fetchPrs(cfg));
   } catch (err) {
     process.stderr.write(`command-center: ${err.message}\n`);
     return 1;
@@ -948,7 +1132,7 @@ function watchTabs() {
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const msg = parseJson(buffer.slice(0, nl));
       buffer = buffer.slice(nl + 1);
-      if (msg?.type === "tab" && msg.window_id) selectTabPr(msg.window_id);
+      if (msg?.type === "tab" && msg.window_id) onTab(msg.window_id);
     }
   });
   child.on("error", () => {}); // "close" comes next
@@ -996,6 +1180,18 @@ function noteWidth() {
 const ui = {
   cfg: DEFAULTS,
   prs: [],
+  // How many PRs the searches found beyond the 50 of each search.
+  hidden: 0,
+  // A question that waits for an answer: { prompt, choices, danger }.
+  confirm: null,
+  // "all", or "repo": only the PRs of the repositories of the tab you are in.
+  scope: "all",
+  // The repositories of the tab you are in, in lower case. null until the
+  // list has looked.
+  tabRepos: null,
+  // The help panel (`h`) is open, scrolled this many lines down.
+  help: false,
+  helpScroll: 0,
   groups: [],
   lines: [],
   selected: 0,
@@ -1032,6 +1228,15 @@ function flash(message) {
   draw();
 }
 
+// Lay the list out again from ui.prs, the scope and the repositories of the
+// tab. The selection stays on the same PR, also when it moved.
+function relayout() {
+  ui.groups = groupByRepo(inScope(ui.prs, ui.scope, ui.tabRepos));
+  ui.lines = buildLines(ui.groups);
+  const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
+  select(at >= 0 ? at : ui.selected);
+}
+
 async function refresh() {
   if (ui.loading) return;
   clearTimeout(ui.refreshTimer);
@@ -1040,7 +1245,7 @@ async function refresh() {
   ui.loading = true;
   draw();
   try {
-    ui.prs = await fetchPrs(ui.cfg);
+    ({ prs: ui.prs, hidden: ui.hidden } = await fetchPrs(ui.cfg));
     ui.error = "";
     ui.loaded = true;
     ui.fetchedAt = Date.now();
@@ -1049,11 +1254,7 @@ async function refresh() {
     ui.error = err.message;
   }
   ui.loading = false;
-  ui.groups = groupByRepo(ui.prs);
-  ui.lines = buildLines(ui.groups);
-  // Stay on the same PR after a refresh, also when it moved.
-  const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
-  select(at >= 0 ? at : ui.selected);
+  relayout();
   draw();
   // The list starts on the PR of the tab you are in.
   if (first && ui.loaded) selectTabPr();
@@ -1063,8 +1264,12 @@ async function refresh() {
 
 function header(w) {
   const title = "Pull requests";
-  const count = ui.loaded ? ` ${ui.prs.length}` : "";
-  const left = ` ${title}${count}`;
+  // Each search returns its first 50 PRs. Say so when it found more, so a
+  // short list is not read as all of your work.
+  const more = ui.loaded && ui.hidden ? ` +${ui.hidden} more` : "";
+  const count = ui.loaded ? ` ${ordered().length}${more}` : "";
+  const scope = scopeLabel(ui.scope, ui.tabRepos);
+  const left = ` ${title}${count}${scope ? ` · ${scope}` : ""}`;
   let status = "";
   let paint = dim;
   if (ui.loading) {
@@ -1078,47 +1283,136 @@ function header(w) {
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
-  return ` ${bold(title)}${dim(count)}${gap}${paint(status)}`;
+  return ` ${bold(title)}${dim(count)}${scope ? dim(` · ${scope}`) : ""}${gap}${paint(status)}`;
 }
 
-// Keep the selected PR on the screen, and its repository heading with it when
-// it is the first PR of its group.
+// Keep the selected PR on the screen, and its repository and section headings
+// with it when it is the first PR of its group.
 function scrollTo(selLine, height) {
-  const prev = ui.lines[selLine - 1];
-  const top = prev?.kind === "repo" ? selLine - 1 : selLine;
+  let top = selLine;
+  while (top > 0 && (ui.lines[top - 1]?.kind === "repo" || ui.lines[top - 1]?.kind === "section")) top -= 1;
   if (top < ui.scroll) ui.scroll = top;
   if (selLine >= ui.scroll + height) ui.scroll = selLine - height + 1;
   ui.scroll = Math.max(0, Math.min(ui.scroll, ui.lines.length - height));
 }
 
 function body(w, height) {
+  if (ui.help) {
+    const lines = helpLines(w);
+    ui.helpScroll = Math.max(0, Math.min(ui.helpScroll, lines.length - height));
+    return lines.slice(ui.helpScroll, ui.helpScroll + height);
+  }
   if (!ui.lines.length) {
     if (!ui.loaded && !ui.error) return [`  ${dim("Loading pull requests…")}`];
     if (!ui.loaded) return [`  ${red(fit(ui.error, w - 2))}`, `  ${dim("r to retry")}`];
+    if (ui.prs.length) return [`  No pull requests in ${fit(scopeLabel(ui.scope, ui.tabRepos), w - 21)}`, `  ${dim("f shows all")}`];
     return [`  No pull requests match`, `  ${dim(fit(ui.cfg.query, w - 2))}`];
   }
   const selLine = ui.lines.findIndex((l) => l.kind === "pr" && l.index === ui.selected);
   scrollTo(selLine, height);
   const visible = ui.lines.slice(ui.scroll, ui.scroll + height);
-  return bodyLines(visible, columns(ui.prs, w), w, ui.selected);
+  return bodyLines(visible, columns(ordered(), w), w, ui.selected);
 }
 
-const HINT = "↑↓ move  ⏎ open  r refresh  q quit";
+function hint() {
+  if (ui.help) return "↑↓ scroll  any other key closes the help";
+  return `h help  ↑↓ move  ⏎ open  m merge  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+}
+
+// ---------------------------------------------------------------------------
+// Help
+//
+// `h` or `?` shows every key, mouse action and mark in place of the list,
+// and what the list does now. The marks come from the tables that draw
+// them, so the help cannot show a mark that the list does not use.
+// ---------------------------------------------------------------------------
+
+const HELP_KEYS = [
+  ["↑ ↓  k j", "Move the selection"],
+  ["PgUp PgDn", "Move one page"],
+  ["g G  Home End", "Go to the top or the bottom"],
+  ["⏎  o", "Open the selected PR in your browser"],
+  ["m", "Merge the selected PR: s squash, c merge commit, r rebase"],
+  ["", "! merges as admin, past the branch rules, when GitHub lets you"],
+  ["a", "Approve the selected PR (asks y). Only PRs by other people"],
+  ["f", "Show only the PRs of the repo of this tab, or all PRs"],
+  ["r", "Refresh now"],
+  ["h  ?", "Show or hide this help"],
+  ["q  Esc", "Close the list"],
+];
+
+const HELP_MOUSE = [
+  ["Click", "Select a PR, and go to the tab that works on it"],
+  ["Double-click", "Open the PR in your browser"],
+  ["Wheel", "Move the selection"],
+];
+
+function helpMarks() {
+  return [
+    [REVIEW_MARKS.APPROVED, "Approved"],
+    [REVIEW_MARKS.CHANGES_REQUESTED, "A reviewer requested changes"],
+    [CI_MARKS.pass, "The checks passed"],
+    [CI_MARKS.fail, "A check failed"],
+    [CI_MARKS.pending, "Checks still run"],
+    [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
+    [COMMENTS_MARK, "Review threads that nobody resolved"],
+    [MERGED_MARK, `Merged in the last ${ui.cfg.merged_hours} hours`],
+    ["dim", "A draft PR"],
+  ];
+}
+
+// What the list does now, from the configuration and the scope.
+function helpNow() {
+  const cfg = ui.cfg;
+  return [
+    ["Shows", ui.scope === "repo" ? `the PRs of ${scopeLabel("repo", ui.tabRepos)} (f for all)` : "all PRs (f for this repo)"],
+    ["Your PRs", cfg.query],
+    ["Reviews", cfg.review_query || "off (review_query = \"\")"],
+    ["Merge", `${cfg.merge_method} is offered first`],
+    ["Refresh", `every ${cfg.refresh_seconds} seconds`],
+    ["Follow", cfg.follow ? "moves to the tab you go to" : "stays in its tab"],
+    ["Config", CONFIG_PATH.replace(HOME, "~")],
+  ];
+}
+
+// The lines of the help panel, `w` cells wide.
+function helpLines(w) {
+  const lines = [];
+  const table = (title, rows) => {
+    if (lines.length) lines.push("");
+    lines.push(` ${bold(title.toUpperCase())}`);
+    const keyWidth = Math.max(...rows.map(([k]) => width(k)));
+    for (const [k, text] of rows) {
+      const room = w - 4 - keyWidth;
+      lines.push(`  ${pad(k, keyWidth)}  ${room > 0 ? dim(fit(text, room)) : ""}`);
+    }
+  };
+  table("Keys", HELP_KEYS);
+  table("Mouse", HELP_MOUSE);
+  table("Marks", helpMarks());
+  table("Now", helpNow());
+  return lines;
+}
 // The screen row (from 1, as mouse reports count) of the first list line:
 // below the header and the blank line under it.
 const BODY_ROW = 3;
+// The lines that are not the list: the header, the blank line under it, the
+// line about the selected PR, and the hint.
+const CHROME_ROWS = 4;
 
 function draw() {
   if (!process.stdout.isTTY) return;
   // One cell less than the full width: a line that fills the last column
   // wraps in a terminal that gives an emoji another width than this script.
   const w = Math.max(10, (process.stdout.columns || 80) - 1);
-  const rows = Math.max(4, process.stdout.rows || 24);
-  const height = rows - 3;
+  const rows = Math.max(CHROME_ROWS + 1, process.stdout.rows || 24);
+  const height = rows - CHROME_ROWS;
   const lines = [header(w), "", ...body(w, height)]; // the list starts on BODY_ROW
-  while (lines.length < rows - 1) lines.push("");
-  lines.length = rows - 1;
-  lines.push(` ${dim(fit(ui.flash || HINT, w - 1))}`);
+  while (lines.length < rows - 2) lines.push("");
+  lines.length = rows - 2;
+  lines.push(` ${dim(fit(detailLine(ui.lines.length ? ordered()[ui.selected] : null), w - 1))}`);
+  if (ui.confirm) lines.push(` ${(ui.confirm.danger ? red : yellow)(fit(ui.confirm.prompt, w - 1))}`);
+  else lines.push(` ${dim(fit(ui.flash || hint(), w - 1))}`);
   process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\r\n")}\x1b[J`);
 }
 
@@ -1134,6 +1428,211 @@ function openSelected() {
     gh(["pr", "view", pr.url, "--web"]).then((g) => {
       if (g.error) flash(`Could not open #${pr.number}: ${ghError(g)}`);
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// This repo or all
+//
+// `f` switches between all PRs and the PRs of the repositories of the tab
+// you are in: the repositories of the remotes of each checkout in the tab.
+// When you go to another tab, the list looks again. A tab with no checkout
+// shows all PRs, and the header says so. The list remembers the choice in
+// ~/.local/state/rex/command-center/scope.json.
+// ---------------------------------------------------------------------------
+
+// The PRs that the list shows. In "repo" scope, a PR counts when its
+// repository, or the fork with its branch, is one of `repos` (lower case).
+// When `repos` is empty or not known yet, all PRs count.
+function inScope(prs, scope, repos) {
+  if (scope !== "repo" || !repos?.length) return prs;
+  return prs.filter((pr) => [pr.repo, pr.headRepo].some((r) => r && repos.includes(r.toLowerCase())));
+}
+
+// What the header says about the scope. "" for all PRs.
+function scopeLabel(scope, repos) {
+  if (scope !== "repo") return "";
+  if (!repos) return "finding the repo of this tab…";
+  if (!repos.length) return "no repo in this tab, showing all";
+  return repos.length > 1 ? `${repos[0]} +${repos.length - 1}` : repos[0];
+}
+
+function rememberedScope() {
+  try {
+    return parseJson(readFileSync(SCOPE_PATH, "utf8"))?.scope === "repo" ? "repo" : "all";
+  } catch {
+    return "all";
+  }
+}
+
+function rememberScope(scope) {
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(SCOPE_PATH, JSON.stringify({ scope }));
+  } catch {
+    // Not remembered: the next list shows all PRs.
+  }
+}
+
+// The repositories of the checkouts in tab `windowId` (without an ID, the
+// tab you are in), in lower case, those of the focused pane first. [] when
+// no pane of the tab is in a git checkout.
+async function reposOfTab(windowId) {
+  if (DEMO) return ["acme/api-server"];
+  if (!OWN_BLOCK) return [];
+  const snap = await snapshot();
+  const id = windowId || ownSession(snap)?.active_window_id;
+  const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
+  looks.sort((a, b) => Number(b.pane.focused) - Number(a.pane.focused));
+  return [...new Set(looks.flatMap((l) => l.repos))];
+}
+
+// Look up the repositories of a tab and lay the list out for them. Only the
+// latest lookup acts, so a fast walk through the tabs ends on the last one.
+let repoSync = 0;
+
+async function syncTabRepos(windowId) {
+  const sync = ++repoSync;
+  const repos = await reposOfTab(windowId);
+  if (sync !== repoSync) return;
+  ui.tabRepos = repos;
+  relayout();
+  draw();
+}
+
+// A tab switch: in "repo" scope, show the PRs of the new tab first, then
+// select the PR of the tab.
+async function onTab(windowId) {
+  if (ui.scope === "repo") await syncTabRepos(windowId);
+  selectTabPr(windowId);
+}
+
+async function toggleScope() {
+  ui.scope = ui.scope === "repo" ? "all" : "repo";
+  rememberScope(ui.scope);
+  if (ui.scope === "all") {
+    relayout();
+    return flash("Showing all PRs");
+  }
+  ui.tabRepos = null;
+  relayout();
+  draw();
+  await syncTabRepos();
+  flash(ui.tabRepos?.length ? `Showing the PRs of ${scopeLabel("repo", ui.tabRepos)}` : "No repo in this tab: showing all PRs");
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+//
+// `m` merges the selected PR and `a` approves it, through `gh`, as you. Each
+// asks first: the hint line shows the keys that answer, and any other key
+// cancels. `m` asks for the merge method: `s` squash, `c` merge commit, `r`
+// rebase, only the ones the repository allows. Merge commit is not `m`, so
+// that `m` pressed twice cancels and does not merge. `a` asks for `y`. The
+// list checks what it knows first (a draft, a merge conflict, your own PR),
+// and GitHub decides the rest: a required review or check that is missing
+// makes `gh` fail, and the hint line shows why.
+// ---------------------------------------------------------------------------
+
+// `choices` maps each key that answers to what it does.
+// `danger` shows the question in red.
+function ask(prompt, choices, danger = false) {
+  clearTimeout(ui.flashTimer);
+  ui.flash = "";
+  ui.confirm = { prompt, choices, danger };
+}
+
+// The key and the words of each merge method, in the order GitHub shows them.
+const METHOD_CHOICES = {
+  merge: { key: "c", label: "merge commit" },
+  squash: { key: "s", label: "squash" },
+  rebase: { key: "r", label: "rebase" },
+};
+
+// The merge methods that `m` offers for `pr`: the ones its repository
+// allows, with `preferred` (merge_method) first. A PR that does not say
+// which methods its repository allows (an old search result, demo data)
+// offers all three, and GitHub refuses a method that is off.
+function mergeChoices(pr, preferred) {
+  const allowed = pr.methods?.length ? pr.methods : MERGE_METHODS;
+  const order = [preferred, ...Object.keys(METHOD_CHOICES)];
+  return [...new Set(order)]
+    .filter((method) => allowed.includes(method))
+    .map((method) => ({ method, ...METHOD_CHOICES[method] }));
+}
+
+// Why `m` cannot merge `pr`, or "" when it can try.
+function mergeRefusal(pr) {
+  if (pr.state !== "OPEN") return `#${pr.number} is ${String(pr.state || "closed").toLowerCase()}`;
+  if (pr.draft) return `#${pr.number} is a draft: mark it ready for review first`;
+  if (pr.mergeable === "CONFLICTING") return `#${pr.number} has merge conflicts`;
+  return "";
+}
+
+// Why `a` cannot approve `pr`, or "" when it can try.
+function approveRefusal(pr) {
+  if (pr.state !== "OPEN") return `#${pr.number} is ${String(pr.state || "closed").toLowerCase()}`;
+  if (!pr.byOther) return `#${pr.number} is your own PR: GitHub does not let you approve it`;
+  return "";
+}
+
+// Run `gh` for an action on `pr`, and refresh when it worked. `words` are
+// the forms of the verb: { doing: "Merging", done: "Merged", verb: "merge" }.
+async function act(pr, words, args) {
+  if (DEMO) return flash(`Demo data: #${pr.number} is made up, nothing was sent`);
+  flash(`${words.doing} #${pr.number}…`);
+  const r = await gh(args);
+  if (r.error) return flash(`Could not ${words.verb} #${pr.number}: ${ghError(r)}`);
+  flash(`${words.done} #${pr.number}`);
+  refresh();
+}
+
+// Whether `m` offers to merge `pr` as an admin, past the rules of its base
+// branch (`gh pr merge --admin`): only when GitHub says that you can, and
+// only when the PR is not ready to merge without it.
+function offersAdmin(pr) {
+  return !!pr.canAdmin && !["CLEAN", "HAS_HOOKS"].includes(pr.mergeState);
+}
+
+// `m` asks for a method. When it may, it also offers `!`, which asks again
+// for an admin merge, in red. So a merge past the branch rules takes two
+// keys and a question that looks different.
+function mergeSelected(admin = false) {
+  const pr = ordered()[ui.selected];
+  if (!pr) return;
+  const refusal = mergeRefusal(pr);
+  if (refusal) return flash(refusal);
+  const choices = mergeChoices(pr, ui.cfg.merge_method);
+  const as = admin ? " as admin" : "";
+  const answers = Object.fromEntries(
+    choices.map((c) => [
+      c.key,
+      () =>
+        act(pr, { doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" }, [
+          "pr",
+          "merge",
+          pr.url,
+          `--${c.method}`,
+          ...(admin ? ["--admin"] : []),
+        ]),
+    ]),
+  );
+  const keys = choices.map((c) => `${c.key} ${c.label}`);
+  if (!admin && offersAdmin(pr)) {
+    answers["!"] = () => mergeSelected(true);
+    keys.push("! as admin");
+  }
+  const what = admin ? `ADMIN MERGE #${pr.number} of ${pr.repo}, past the branch rules` : `Merge #${pr.number} of ${pr.repo}`;
+  ask(`${what}: ${keys.join(" · ")} · any other key cancels`, answers, admin);
+}
+
+function approveSelected() {
+  const pr = ordered()[ui.selected];
+  if (!pr) return;
+  const refusal = approveRefusal(pr);
+  if (refusal) return flash(refusal);
+  ask(`Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`, {
+    y: () => act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, ["pr", "review", pr.url, "--approve"]),
   });
 }
 
@@ -1206,9 +1705,36 @@ function onMouse({ button, row, press }) {
   else goToTab(ordered()[line.index]);
 }
 
+// A key while the help is open: the arrows, the pages and the wheel scroll
+// it, and any other key or a click closes it. So `q` and Esc close the help,
+// not the list.
+function helpKey(key) {
+  const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
+  const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+  if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
+  const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
+  if (step) {
+    ui.helpScroll = Math.max(0, ui.helpScroll + step);
+    return;
+  }
+  ui.help = false;
+}
+
 function onKey(key, quit) {
+  if (key === "\x03") return quit(); // Ctrl-C, also during a question
+  if (ui.confirm) {
+    // A mouse release, a motion or the wheel is not an answer.
+    if (typeof key === "object" && (!key.press || key.button & 96)) return;
+    const { choices } = ui.confirm;
+    ui.confirm = null;
+    const answer = typeof key === "string" ? key.toLowerCase() : "";
+    const choice = Object.hasOwn(choices, answer) && choices[answer];
+    if (choice) return choice();
+    return flash("Cancelled");
+  }
+  if (ui.help) return helpKey(key);
   if (typeof key === "object") return onMouse(key);
-  const page = Math.max(1, (process.stdout.rows || 24) - 4);
+  const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
   switch (key) {
     case "q":
     case "esc":
@@ -1235,6 +1761,17 @@ function onKey(key, quit) {
       return openSelected();
     case "r":
       return refresh();
+    case "m":
+      return mergeSelected();
+    case "a":
+      return approveSelected();
+    case "h":
+    case "?":
+      ui.help = true;
+      ui.helpScroll = 0;
+      return;
+    case "f":
+      return toggleScope();
   }
 }
 
@@ -1269,7 +1806,9 @@ function runPane() {
   // The ages and the "updated" clock get old between refreshes.
   setInterval(draw, 30000).unref();
 
+  ui.scope = rememberedScope();
   refresh();
+  if (ui.scope === "repo") syncTabRepos();
   watchTabs();
   process.on("exit", () => follower?.child.kill());
   noteWidth();
@@ -1393,7 +1932,18 @@ if (require.main === module) {
     makeConfig,
     searchQuery,
     mergedQuery,
+    reviewQuery,
     combinePrs,
+    hiddenCount,
+    buildLines,
+    detailLine,
+    mergeRefusal,
+    mergeChoices,
+    inScope,
+    scopeLabel,
+    helpLines,
+    offersAdmin,
+    approveRefusal,
     ciState,
     prMarks,
     toPr,

@@ -33,3 +33,12 @@ refresh_seconds = 120
 
 # Move the list to each tab that you go to. false leaves it in its tab.
 follow = true
+
+# The search for the PRs that wait for your review. They show first, in a
+# section of their own, with their authors. It uses the same exclude_repos
+# and show_drafts as query. "" turns the section off.
+review_query = "is:pr is:open review-requested:@me archived:false"
+
+# The merge method that `m` offers first: "squash", "merge" or "rebase".
+# `m` offers only the methods that the repository allows.
+merge_method = "squash"
