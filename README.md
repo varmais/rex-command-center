@@ -1,6 +1,6 @@
 # rex-command-center
 
-> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is the pull requests that wait for your review, your open pull requests and the pull requests that merged in the last three hours, with marks for CI, merge conflicts, reviews and open review threads. You can merge and approve from the list.
+> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is the pull requests that wait for your review, your open pull requests and the pull requests that merged in the last five minutes, with marks for CI, merge conflicts, reviews and open review threads. You can merge and approve from the list.
 
 ![The Command Center pane lists thirteen pull requests from four repositories. Each pull request has marks for its checks, its review state, its merge conflicts and its open review threads. One pull request is merged.](docs/screenshot.png)
 
@@ -72,6 +72,7 @@ These keys work in the list:
 | `⏎`, `o` | Open the selected PR in your browser. |
 | `r` | Refresh now. |
 | `m` | Merge the selected PR. The list asks for the method first. |
+| `M` | [Merge as admin](#admin-merge), past the rules of the base branch, when GitHub lets you. The list asks first, in red. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
 | `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
@@ -174,13 +175,34 @@ method, and offers only the methods that the repository allows:
 `merge_method` sets the method that the question shows first. A merge commit
 is `c`, not `m`, so `m` pressed twice cancels and does not merge.
 
-When GitHub lets you merge the PR past the rules of its base branch, and the
-PR is not ready to merge without that, the question also offers `! as admin`.
-`!` asks again, in red, and the method key then runs `gh pr merge --admin`:
+### Admin merge
+
+`M` (shift-m) merges the selected PR past the rules of its base branch, with
+`gh pr merge --admin`. Use it for a PR that GitHub blocks, for example for a
+missing review, when you are allowed to bypass that rule. First the list asks
+GitHub which rulesets apply to the base branch, and whether you can bypass
+each of them. Then it asks for the method, in red, and names the rulesets
+that the merge goes past:
 
 ```text
- ADMIN MERGE #479 of acme/api-server, past the branch rules: s squash · r rebase · any other key cancels
+ ADMIN MERGE #479 of acme/api-server, past pr-gate on main: s squash · r rebase · any other key cancels
 ```
+
+The list counts only the rulesets that can stop a merge. A ruleset that only
+stops deletion, force pushes or creation does not count. You can bypass a
+ruleset when GitHub says `always`, `pull_requests_only` or `exempt` for you.
+If any ruleset that stops the merge says `never`, `M` names it and does not
+ask. When no ruleset stops the merge, classic branch protection decides
+(`viewerCanMergeAsAdmin`).
+
+GitHub's `viewerCanMergeAsAdmin` covers only classic branch protection. For
+a PR that only rulesets block, it says `false`, also when you are on their
+bypass list. So the list asks about the rulesets itself. It asks only when
+you press `M`, one time for each repository and base branch while the list
+runs, so a refresh is still one GitHub call.
+
+`M` does not ask about a PR that is ready to merge: `m` merges it. A draft or
+a PR with merge conflicts is refused as with `m`.
 
 `a` asks for `y`. Any other key, `Esc` too, cancels and leaves the list open.
 The list does not ask when it already knows the answer: a draft, a PR with
@@ -216,14 +238,16 @@ column that no PR uses.
 | 🟡 | Checks still run. |
 | 🔀 | The PR has merge conflicts. This mark replaces the CI mark. |
 | 💬 | The PR has review threads that nobody resolved. |
-| 🟣 | The PR merged in the last three hours, or in the time that `merged_hours` sets. |
+| 🟣 | The PR merged in the last five minutes, or in the time that `merged_minutes` sets. |
 
 Draft PRs are dim. Set `show_drafts = false` to remove them. The column on the
 right shows when each PR changed last.
 
-A merged PR stays in the list for three hours. So the tab that worked on the
-PR still finds it in the list after the merge. Set `merged_hours = 0` to list
-only open PRs.
+A merged PR stays in the list for five minutes after it merged, and then
+leaves it. The list removes it on time, also between two refreshes. Set
+`merged_minutes` to keep merged PRs longer, or `merged_minutes = 0` to list
+only open PRs. An old config with `merged_hours` still works when it has no
+`merged_minutes`.
 
 The PRs that wait for your review come first, under **Review requested**,
 with the author of each PR beside its age. Your PRs follow, under **Your
@@ -247,7 +271,7 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `query` | `"is:pr is:open author:@me archived:false"` | The GitHub search that picks the PRs. |
 | `exclude_repos` | `[]` | The repositories (`"owner/name"`) whose PRs the list never shows. |
 | `show_drafts` | `true` | Show draft PRs (dim). `false` removes them. |
-| `merged_hours` | `3` | Also show the PRs that merged in the last this many hours (🟣). `0` shows only open PRs. |
+| `merged_minutes` | `5` | Also show the PRs that merged in the last this many minutes (🟣). `0` shows only open PRs. |
 | `refresh_seconds` | `120` | How often the list refreshes by itself. The minimum is 30. |
 | `follow` | `true` | Move the list to the tab you go to. `false` keeps it in its tab. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
@@ -262,7 +286,7 @@ query = "is:pr author:@me merged:>=2026-10-01"          # PRs merged since Octob
 ```
 
 The merged PRs come from the same `query`. The list replaces `is:open` with
-"merged in the last `merged_hours`". For example, with `review-requested:@me`,
+"merged in the last `merged_minutes`". For example, with `review-requested:@me`,
 the merged PRs are the PRs that you had to review and that merged since then.
 
 To hide some repositories without a change to the query, put them in

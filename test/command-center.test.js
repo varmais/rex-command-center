@@ -44,26 +44,60 @@ test("searchQuery adds excluded repos, drafts and the sort", () => {
   assert.equal(cc.searchQuery(cc.makeConfig({ query: "is:pr sort:created-asc" })), "is:pr sort:created-asc");
 });
 
-test("makeConfig keeps merged_hours = 0, and replaces a bad value", () => {
-  assert.equal(cc.makeConfig({}).merged_hours, 3);
-  assert.equal(cc.makeConfig({ merged_hours: 0 }).merged_hours, 0);
-  assert.equal(cc.makeConfig({ merged_hours: 12 }).merged_hours, 12);
-  assert.equal(cc.makeConfig({ merged_hours: -1 }).merged_hours, 3);
-  assert.equal(cc.makeConfig({ merged_hours: "many" }).merged_hours, 3);
+test("makeConfig keeps merged_minutes = 0, and replaces a bad value", () => {
+  assert.equal(cc.makeConfig({}).merged_minutes, 5);
+  assert.equal(cc.makeConfig({ merged_minutes: 0 }).merged_minutes, 0);
+  assert.equal(cc.makeConfig({ merged_minutes: 12 }).merged_minutes, 12);
+  assert.equal(cc.makeConfig({ merged_minutes: -1 }).merged_minutes, 5);
+  assert.equal(cc.makeConfig({ merged_minutes: "many" }).merged_minutes, 5);
 });
 
-test("mergedQuery replaces open with merged in the last merged_hours", () => {
+test("makeConfig reads an old merged_hours, unless merged_minutes is set", () => {
+  assert.equal(cc.makeConfig({ merged_hours: 3 }).merged_minutes, 180);
+  assert.equal(cc.makeConfig({ merged_hours: 0 }).merged_minutes, 0);
+  assert.equal(cc.makeConfig({ merged_hours: 3, merged_minutes: 10 }).merged_minutes, 10);
+  assert.equal(cc.makeConfig({ merged_hours: 3 }).merged_hours, undefined);
+});
+
+test("mergedQuery replaces open with merged in the last merged_minutes", () => {
   const now = Date.parse("2026-12-10T12:00:00.000Z");
   const cfg = cc.makeConfig({ exclude_repos: ["acme/web"], show_drafts: false });
   assert.equal(
     cc.mergedQuery(cfg, now),
-    "is:pr author:@me archived:false is:merged merged:>=2026-12-10T09:00:00Z -repo:acme/web draft:false sort:updated-desc",
+    "is:pr author:@me archived:false is:merged merged:>=2026-12-10T11:55:00Z -repo:acme/web draft:false sort:updated-desc",
   );
   assert.equal(
-    cc.mergedQuery(cc.makeConfig({ query: "state:open is:pr reopened:x", merged_hours: 1 }), now),
+    cc.mergedQuery(cc.makeConfig({ query: "state:open is:pr reopened:x", merged_minutes: 60 }), now),
     "is:pr reopened:x is:merged merged:>=2026-12-10T11:00:00Z sort:updated-desc",
   );
-  assert.equal(cc.mergedQuery(cc.makeConfig({ merged_hours: 0 }), now), "");
+  assert.equal(cc.mergedQuery(cc.makeConfig({ merged_minutes: 0 }), now), "");
+});
+
+test("freshPrs drops a merged PR merged_minutes after it merged, and nextExpiry says when", () => {
+  const now = Date.parse("2026-12-10T12:00:00.000Z");
+  const min = 60000;
+  const prs = [
+    { number: 1, state: "OPEN", mergedAt: 0 },
+    { number: 2, state: "MERGED", mergedAt: now - 1 * min },
+    { number: 3, state: "MERGED", mergedAt: now - 6 * min },
+    { number: 4, state: "MERGED", mergedAt: 0 },
+    { number: 5, state: "MERGED", mergedAt: now - 4 * min },
+  ];
+  const numbers = (list) => list.map((p) => p.number);
+  const cfg = cc.makeConfig({});
+  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now)), [1, 2, 4, 5]);
+  assert.equal(cc.nextExpiry(prs, cfg, now), now + 1 * min);
+  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now + 2 * min)), [1, 2, 4]);
+  assert.equal(cc.nextExpiry(prs, cfg, now + 2 * min), now + 4 * min);
+  assert.equal(cc.nextExpiry(prs, cfg, now + 5 * min), 0);
+  const off = cc.makeConfig({ merged_minutes: 0 });
+  assert.deepEqual(numbers(cc.freshPrs(prs, off, now)), [1, 2, 3, 4, 5]);
+  assert.equal(cc.nextExpiry(prs, off, now), 0);
+});
+
+test("toPr reads when a PR merged", () => {
+  assert.equal(cc.toPr({ number: 1, url: "u", state: "MERGED", mergedAt: "2026-12-10T12:00:00Z" }).mergedAt, Date.parse("2026-12-10T12:00:00Z"));
+  assert.equal(cc.toPr({ number: 1, url: "u", state: "OPEN", mergedAt: null }).mergedAt, 0);
 });
 
 test("combinePrs shows each PR one time, newest first", () => {
@@ -451,10 +485,41 @@ test("toPr reads the merge methods and the admin merge of a PR", () => {
   );
 });
 
-test("offersAdmin only when GitHub allows it and the PR is not ready", () => {
-  assert.equal(cc.offersAdmin({ canAdmin: true, mergeState: "BLOCKED" }), true);
-  assert.equal(cc.offersAdmin({ canAdmin: true, mergeState: "CLEAN" }), false);
-  assert.equal(cc.offersAdmin({ canAdmin: false, mergeState: "BLOCKED" }), false);
+test("bypassVerdict: the rulesets that block a merge decide, then classic protection", () => {
+  // The rules of a branch with an org baseline (no force push, no deletion)
+  // and a PR gate (reviews and checks), as GitHub lists them.
+  const rules = [
+    { type: "non_fast_forward", ruleset_id: 1 },
+    { type: "deletion", ruleset_id: 1 },
+    { type: "pull_request", ruleset_id: 2 },
+    { type: "required_status_checks", ruleset_id: 2 },
+    { type: "non_fast_forward", ruleset_id: 2 },
+  ];
+  const gate = (bypass) => ({ id: 2, name: "pr-gate", current_user_can_bypass: bypass });
+  const baseline = { id: 1, name: "baseline", current_user_can_bypass: "never" };
+
+  // viewerCanMergeAsAdmin is false for a PR that only rulesets block, also
+  // for a bypass actor. The ruleset says yes.
+  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [baseline, gate("pull_requests_only")], base: "main" }), {
+    ok: true,
+    past: ["pr-gate"],
+  });
+  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("always")] }), { ok: true, past: ["pr-gate"] });
+  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("never")], base: "main", canAdmin: true }), {
+    ok: false,
+    reason: "you cannot bypass pr-gate on main",
+  });
+  // No ruleset blocks: classic branch protection decides.
+  assert.deepEqual(cc.bypassVerdict({ rules: rules.slice(0, 2), rulesets: [], canAdmin: true }), { ok: true, past: [] });
+  assert.deepEqual(cc.bypassVerdict({ rules: [], rulesets: [], base: "main" }), {
+    ok: false,
+    reason: "GitHub does not let you merge past the rules of main",
+  });
+});
+
+test("rulesPath keeps the slashes of a branch and encodes the rest", () => {
+  assert.equal(cc.rulesPath("acme/web", "main"), "repos/acme/web/rules/branches/main?per_page=100");
+  assert.equal(cc.rulesPath("acme/web", "release/v1#2"), "repos/acme/web/rules/branches/release/v1%232?per_page=100");
 });
 
 test("inScope keeps the PRs of the tab's repositories, or all", () => {
@@ -483,7 +548,7 @@ test("scopeLabel says which repo the list shows", () => {
 test("helpLines lists every key, the marks and the configuration, within the width", () => {
   const lines = cc.helpLines(70);
   const text = lines.join("\n");
-  for (const key of ["⏎  o", "m ", "a ", "f ", "r ", "h  ?", "q  Esc"]) assert.ok(text.includes(`  ${key}`), key);
+  for (const key of ["⏎  o", "m ", "M ", "a ", "f ", "r ", "h  ?", "q  Esc"]) assert.ok(text.includes(`  ${key}`), key);
   for (const mark of ["📝", "✋", "✅", "❌", "🟡", "🔀", "💬", "🟣"]) assert.ok(text.includes(mark), mark);
   assert.ok(text.includes("is:pr is:open author:@me archived:false"));
   for (const line of lines) assert.ok(cc.width(line) <= 70, line);

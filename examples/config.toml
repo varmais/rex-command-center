@@ -23,9 +23,10 @@ exclude_repos = [
 show_drafts = true
 
 # Also list the PRs that `query` finds that merged in the last this many
-# hours, marked 🟣. The list does a second search: `query` with `is:open`
-# replaced by "merged in the last merged_hours". 0 lists only open PRs.
-merged_hours = 3
+# minutes, marked 🟣. The list does a second search: `query` with `is:open`
+# replaced by "merged in the last merged_minutes", and removes each merged PR
+# on time, also between two refreshes. 0 lists only open PRs.
+merged_minutes = 5
 
 # How often the list refreshes by itself, in seconds. The minimum is 30.
 # Push `r` in the list to refresh at once.

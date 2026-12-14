@@ -2,7 +2,7 @@
 //
 // Command Center for Rex: a pane that lists the work you have in flight. For
 // now, that is your open pull requests and the pull requests that merged in
-// the last three hours, each marked the way rex-github-tabs marks a tab: 📝 approved, ✅ ❌ 🟡 for its checks, 🔀 for merge conflicts,
+// the last five minutes, each marked the way rex-github-tabs marks a tab: 📝 approved, ✅ ❌ 🟡 for its checks, 🔀 for merge conflicts,
 // 💬 for review threads that nobody resolved, 🟣 when merged. Also ✋ when a
 // reviewer requested changes. The PRs that wait for your review come first,
 // in a section of their own.
@@ -72,8 +72,8 @@ const DEFAULTS = {
   // List draft PRs (dimmed). false leaves them out.
   show_drafts: true,
   // Also list the PRs that `query` finds that merged in the last this many
-  // hours, marked 🟣. 0 lists only open PRs.
-  merged_hours: 3,
+  // minutes, marked 🟣. 0 lists only open PRs.
+  merged_minutes: 5,
   // How often the list refreshes by itself. `r` refreshes on demand.
   refresh_seconds: 120,
   // Move the list to the tab you go to, so it is always in view. false
@@ -134,9 +134,12 @@ function makeConfig(user) {
   if (!Array.isArray(cfg.exclude_repos)) cfg.exclude_repos = [];
   cfg.show_drafts = cfg.show_drafts !== false;
   // 0 turns merged PRs off. So 0 must not change to the default, as a value
-  // that is not a number does.
-  const hours = Number(cfg.merged_hours);
-  cfg.merged_hours = hours >= 0 ? hours : DEFAULTS.merged_hours;
+  // that is not a number does. An old config with merged_hours and no
+  // merged_minutes still works.
+  const legacy = user?.merged_minutes === undefined && user?.merged_hours !== undefined;
+  const minutes = legacy ? Number(user.merged_hours) * 60 : Number(cfg.merged_minutes);
+  cfg.merged_minutes = minutes >= 0 ? minutes : DEFAULTS.merged_minutes;
+  delete cfg.merged_hours;
   cfg.refresh_seconds = Math.max(30, Number(cfg.refresh_seconds) || DEFAULTS.refresh_seconds);
   cfg.follow = cfg.follow !== false;
   return cfg;
@@ -178,7 +181,7 @@ const SEARCH_QUERY = `query($q: String!, $merged: String!, $withMerged: Boolean!
   review: search(query: $review, type: ISSUE, first: 50) @include(if: $withReview) { issueCount nodes { ...pr } }
 }
 fragment pr on PullRequest {
-  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt viewerCanMergeAsAdmin
+  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt mergedAt viewerCanMergeAsAdmin
   additions deletions changedFiles
   author { login }
   labels(first: 10) { nodes { name } }
@@ -251,7 +254,8 @@ function toPr(node, section = "mine") {
     labels: (node.labels?.nodes || []).map((l) => oneLine(l?.name)).filter(Boolean),
     // CLEAN, BEHIND, BLOCKED, DIRTY, UNSTABLE, HAS_HOOKS, DRAFT or UNKNOWN.
     mergeState: node.mergeStateStatus || "",
-    // You can merge it past the rules of its base branch: `gh pr merge --admin`.
+    // Classic branch protection lets you merge it past its rules. This says
+    // nothing about rulesets: `M` asks GitHub about those when you press it.
     canAdmin: node.viewerCanMergeAsAdmin === true,
     // More threads than the first 100: the count below is a floor.
     moreComments: (Number(node.reviewThreads?.totalCount) || 0) > threads.length,
@@ -268,6 +272,8 @@ function toPr(node, section = "mine") {
     headRepo: node.headRepository?.nameWithOwner || "",
     draft: !!node.isDraft,
     updatedAt: Date.parse(node.updatedAt) || 0,
+    // 0 for a PR that did not merge.
+    mergedAt: Date.parse(node.mergedAt) || 0,
     state: node.state,
     ci: ciState(checks),
     // MERGEABLE, CONFLICTING, or UNKNOWN while GitHub calculates it.
@@ -346,15 +352,35 @@ function reviewQuery(cfg) {
 }
 
 // The search for the PRs that merged recently: `query`, with "merged in the
-// last `merged_hours`" in place of "open". "" when merged PRs are off.
+// last `merged_minutes`" in place of "open". "" when merged PRs are off.
 function mergedQuery(cfg, now = Date.now()) {
-  if (!cfg.merged_hours) return "";
-  const since = new Date(now - cfg.merged_hours * 3600000).toISOString().replace(/\.\d+Z$/, "Z");
+  if (!cfg.merged_minutes) return "";
+  const since = new Date(now - cfg.merged_minutes * 60000).toISOString().replace(/\.\d+Z$/, "Z");
   const query = cfg.query
     .replace(/(^|\s)(is|state):open(?=\s|$)/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return searchQuery({ ...cfg, query: `${query} is:merged merged:>=${since}` });
+}
+
+// A merged PR leaves the list `merged_minutes` after it merged, also
+// between two refreshes. A merged PR without a merge time stays until the
+// next search leaves it out. With merged PRs off, a query without is:open
+// can still find merged PRs, and they stay.
+function freshPrs(prs, cfg, now = Date.now()) {
+  if (!cfg.merged_minutes) return prs;
+  const since = now - cfg.merged_minutes * 60000;
+  return prs.filter((pr) => pr.state !== "MERGED" || !pr.mergedAt || pr.mergedAt > since);
+}
+
+// When the next merged PR leaves the list, or 0 when none will.
+function nextExpiry(prs, cfg, now = Date.now()) {
+  if (!cfg.merged_minutes) return 0;
+  const times = prs
+    .filter((pr) => pr.state === "MERGED" && pr.mergedAt)
+    .map((pr) => pr.mergedAt + cfg.merged_minutes * 60000)
+    .filter((t) => t > now);
+  return times.length ? Math.min(...times) : 0;
 }
 
 // The PRs of the two searches as one list. A query that finds merged PRs
@@ -422,6 +448,7 @@ function demoPrs() {
     mergeable: "MERGEABLE",
     mergeState: "CLEAN",
     methods: [],
+    mergedAt: 0,
     canAdmin: false,
     review: "",
     comments: 0,
@@ -437,7 +464,7 @@ function demoPrs() {
     pr("acme/api-server", 479, "fix(billing): round invoice totals per line item", 25, { ci: "fail", review: "CHANGES_REQUESTED", mergeState: "BLOCKED", labels: ["billing", "bug"], methods: ["squash", "rebase"], canAdmin: true }),
     pr("acme/web-app", 1290, "feat(dashboard): add a weekly usage chart", 48, { review: "APPROVED", comments: 1 }),
     pr("acme/api-server", 476, "chore(deps): bump the Go toolchain to 1.25", 52, { ci: "pending" }),
-    pr("acme/web-app", 1288, "fix(auth): keep the session when a tab wakes from sleep", 75, { state: "MERGED" }),
+    pr("acme/web-app", 1288, "fix(auth): keep the session when a tab wakes from sleep", 75, { state: "MERGED", mergedAt: Date.now() - 2 * 60000 }),
     pr("acme/infra", 88, "ci: run the integration tests on arm64 runners", 130, { ci: "pending" }),
     pr("acme/api-server", 471, "perf(search): cache query plans across requests", 190, { review: "APPROVED" }),
     pr("acme/web-app", 1284, "fix(forms): keep focus on the first invalid field", 310, { ci: "fail", comments: 3 }),
@@ -721,6 +748,7 @@ async function printOnce(cfg) {
   let prs;
   try {
     ({ prs } = await fetchPrs(cfg));
+    prs = freshPrs(prs, cfg);
   } catch (err) {
     process.stderr.write(`command-center: ${err.message}\n`);
     return 1;
@@ -1204,6 +1232,8 @@ const ui = {
   flash: "",
   flashTimer: null,
   refreshTimer: null,
+  // Lays the list out again when the next merged PR leaves it.
+  expiryTimer: null,
 };
 
 // The PRs in the order of the list, which is the order of the selection.
@@ -1231,10 +1261,19 @@ function flash(message) {
 // Lay the list out again from ui.prs, the scope and the repositories of the
 // tab. The selection stays on the same PR, also when it moved.
 function relayout() {
-  ui.groups = groupByRepo(inScope(ui.prs, ui.scope, ui.tabRepos));
+  const now = Date.now();
+  ui.groups = groupByRepo(inScope(freshPrs(ui.prs, ui.cfg, now), ui.scope, ui.tabRepos));
   ui.lines = buildLines(ui.groups);
   const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
   select(at >= 0 ? at : ui.selected);
+  clearTimeout(ui.expiryTimer);
+  const next = nextExpiry(ui.prs, ui.cfg, now);
+  if (next) {
+    ui.expiryTimer = setTimeout(() => {
+      relayout();
+      draw();
+    }, next - now + 50);
+  }
 }
 
 async function refresh() {
@@ -1316,7 +1355,7 @@ function body(w, height) {
 
 function hint() {
   if (ui.help) return "↑↓ scroll  any other key closes the help";
-  return `h help  ↑↓ move  ⏎ open  m merge  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
+  return `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${ui.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1333,7 +1372,7 @@ const HELP_KEYS = [
   ["g G  Home End", "Go to the top or the bottom"],
   ["⏎  o", "Open the selected PR in your browser"],
   ["m", "Merge the selected PR: s squash, c merge commit, r rebase"],
-  ["", "! merges as admin, past the branch rules, when GitHub lets you"],
+  ["M", "Merge as admin, past the branch rules, when GitHub lets you"],
   ["a", "Approve the selected PR (asks y). Only PRs by other people"],
   ["f", "Show only the PRs of the repo of this tab, or all PRs"],
   ["r", "Refresh now"],
@@ -1356,7 +1395,7 @@ function helpMarks() {
     [CI_MARKS.pending, "Checks still run"],
     [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
     [COMMENTS_MARK, "Review threads that nobody resolved"],
-    [MERGED_MARK, `Merged in the last ${ui.cfg.merged_hours} hours`],
+    [MERGED_MARK, `Merged in the last ${ui.cfg.merged_minutes} minutes`],
     ["dim", "A draft PR"],
   ];
 }
@@ -1587,21 +1626,10 @@ async function act(pr, words, args) {
   refresh();
 }
 
-// Whether `m` offers to merge `pr` as an admin, past the rules of its base
-// branch (`gh pr merge --admin`): only when GitHub says that you can, and
-// only when the PR is not ready to merge without it.
-function offersAdmin(pr) {
-  return !!pr.canAdmin && !["CLEAN", "HAS_HOOKS"].includes(pr.mergeState);
-}
-
-// `m` asks for a method. When it may, it also offers `!`, which asks again
-// for an admin merge, in red. So a merge past the branch rules takes two
-// keys and a question that looks different.
-function mergeSelected(admin = false) {
-  const pr = ordered()[ui.selected];
-  if (!pr) return;
-  const refusal = mergeRefusal(pr);
-  if (refusal) return flash(refusal);
+// The answers to a merge question: the key of each method that the
+// repository allows runs `gh pr merge` with it, and with `--admin` when
+// `admin`. `keys` are the words of the question.
+function methodAnswers(pr, admin) {
   const choices = mergeChoices(pr, ui.cfg.merge_method);
   const as = admin ? " as admin" : "";
   const answers = Object.fromEntries(
@@ -1617,13 +1645,108 @@ function mergeSelected(admin = false) {
         ]),
     ]),
   );
-  const keys = choices.map((c) => `${c.key} ${c.label}`);
-  if (!admin && offersAdmin(pr)) {
-    answers["!"] = () => mergeSelected(true);
-    keys.push("! as admin");
+  return { answers, keys: choices.map((c) => `${c.key} ${c.label}`) };
+}
+
+// `m` asks for a method, and merges the way the merge button does.
+function mergeSelected() {
+  const pr = ordered()[ui.selected];
+  if (!pr) return;
+  const refusal = mergeRefusal(pr);
+  if (refusal) return flash(refusal);
+  const { answers, keys } = methodAnswers(pr, false);
+  ask(`Merge #${pr.number} of ${pr.repo}: ${keys.join(" · ")} · any other key cancels`, answers);
+}
+
+// The merge states in which a PR merges without going past any rule.
+const READY_STATES = ["CLEAN", "HAS_HOOKS"];
+
+// The rule types that do not stop a merge: a ruleset with only these (no
+// deletion, no force push, no creation) need not be bypassed.
+const HARMLESS_RULES = new Set(["deletion", "non_fast_forward", "creation"]);
+// The values of a ruleset's current_user_can_bypass that let you merge a PR
+// past it. "never" does not.
+const BYPASSES = new Set(["always", "pull_requests_only", "exempt"]);
+
+// Whether you can merge past the rules of the base branch, from what GitHub
+// said: `canAdmin` (classic branch protection), the rules of the branch
+// ([{ type, ruleset_id }]) and their rulesets ([{ id, name,
+// current_user_can_bypass }]). { ok: true, past } names the rulesets the
+// merge goes past; { ok: false, reason } says why it cannot.
+//
+// viewerCanMergeAsAdmin covers only classic branch protection. GitHub says
+// false for a PR that only rulesets block, also when you are on their
+// bypass list. So the rulesets decide when they block, and canAdmin decides
+// when nothing but classic protection does.
+function bypassVerdict({ canAdmin = false, rules = [], rulesets = [], base = "the base branch" }) {
+  const stopping = new Set(rules.filter((r) => !HARMLESS_RULES.has(r.type)).map((r) => r.ruleset_id));
+  const blockers = rulesets.filter((rs) => stopping.has(rs.id));
+  const stuck = blockers.filter((rs) => !BYPASSES.has(rs.current_user_can_bypass));
+  if (stuck.length) return { ok: false, reason: `you cannot bypass ${stuck.map((rs) => rs.name).join(", ")} on ${base}` };
+  if (blockers.length) return { ok: true, past: blockers.map((rs) => rs.name) };
+  if (canAdmin) return { ok: true, past: [] };
+  return { ok: false, reason: `GitHub does not let you merge past the rules of ${base}` };
+}
+
+// The REST path of the rules that apply to `base` in `repo`. The slashes of
+// a branch name stay.
+function rulesPath(repo, base) {
+  return `repos/${repo}/rules/branches/${base.split("/").map(encodeURIComponent).join("/")}?per_page=100`;
+}
+
+async function ghJson(path) {
+  const r = await gh(["api", path]);
+  if (r.error) throw new Error(ghError(r));
+  return JSON.parse(r.stdout);
+}
+
+// The rules and the blocking rulesets of each repository and base branch,
+// asked one time while the list runs: rulesets and bypass lists change
+// rarely. A lookup that fails is forgotten, so the next `M` asks again.
+const bypassCache = new Map();
+
+function bypassOf(pr) {
+  const key = `${pr.repo}\n${pr.base}`;
+  if (!bypassCache.has(key)) {
+    const lookup = (async () => {
+      const rules = await ghJson(rulesPath(pr.repo, pr.base));
+      const ids = [...new Set(rules.filter((r) => !HARMLESS_RULES.has(r.type)).map((r) => r.ruleset_id))];
+      const rulesets = await Promise.all(ids.map((id) => ghJson(`repos/${pr.repo}/rulesets/${id}`)));
+      return { rules, rulesets };
+    })();
+    lookup.catch(() => bypassCache.delete(key));
+    bypassCache.set(key, lookup);
   }
-  const what = admin ? `ADMIN MERGE #${pr.number} of ${pr.repo}, past the branch rules` : `Merge #${pr.number} of ${pr.repo}`;
-  ask(`${what}: ${keys.join(" · ")} · any other key cancels`, answers, admin);
+  return bypassCache.get(key);
+}
+
+// `M` merges the selected PR past the rules of its base branch, with
+// `gh pr merge --admin`. It first asks GitHub which rulesets block the merge
+// and whether you can bypass each, then asks for the method, in red. A PR
+// that is ready to merge does not need it.
+async function adminMergeSelected() {
+  const pr = ordered()[ui.selected];
+  if (!pr) return;
+  const refusal = mergeRefusal(pr);
+  if (refusal) return flash(refusal);
+  if (READY_STATES.includes(pr.mergeState)) return flash(`#${pr.number} is ready to merge: m merges it without admin`);
+  let verdict;
+  if (DEMO) {
+    verdict = bypassVerdict({ canAdmin: pr.canAdmin, base: pr.base });
+  } else {
+    flash(`Checking whether you can bypass the rules of ${pr.base}…`);
+    try {
+      const { rules, rulesets } = await bypassOf(pr);
+      verdict = bypassVerdict({ canAdmin: pr.canAdmin, rules, rulesets, base: pr.base });
+    } catch (err) {
+      return flash(`Could not read the rules of ${pr.base} in ${pr.repo}: ${err.message}`);
+    }
+  }
+  if (!verdict.ok) return flash(`Cannot merge #${pr.number} as admin: ${verdict.reason}`);
+  const past = verdict.past.length ? `${verdict.past.join(", ")} on ${pr.base}` : `the rules of ${pr.base}`;
+  const { answers, keys } = methodAnswers(pr, true);
+  ask(`ADMIN MERGE #${pr.number} of ${pr.repo}, past ${past}: ${keys.join(" · ")} · any other key cancels`, answers, true);
+  draw();
 }
 
 function approveSelected() {
@@ -1763,6 +1886,8 @@ function onKey(key, quit) {
       return refresh();
     case "m":
       return mergeSelected();
+    case "M":
+      return adminMergeSelected();
     case "a":
       return approveSelected();
     case "h":
@@ -1932,6 +2057,10 @@ if (require.main === module) {
     makeConfig,
     searchQuery,
     mergedQuery,
+    freshPrs,
+    nextExpiry,
+    bypassVerdict,
+    rulesPath,
     reviewQuery,
     combinePrs,
     hiddenCount,
@@ -1942,7 +2071,6 @@ if (require.main === module) {
     inScope,
     scopeLabel,
     helpLines,
-    offersAdmin,
     approveRefusal,
     ciState,
     prMarks,
