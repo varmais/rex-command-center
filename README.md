@@ -185,8 +185,11 @@ each of them. Then it asks for the method, in red, and names the rulesets
 that the merge goes past:
 
 ```text
- ADMIN MERGE #479 of acme/api-server, past pr-gate on main: s squash · r rebase · any other key cancels
+ ADMIN MERGE #479 of acme/api-server: s squash · r rebase · any other key cancels · goes past pr-gate on main
 ```
+
+The keys come first. So when the pane is narrow, the end of the question is
+what gets cut, not the keys.
 
 The list counts only the rulesets that can stop a merge. A ruleset that only
 stops deletion, force pushes or creation does not count. You can bypass a
@@ -210,9 +213,14 @@ merge conflicts, and your own PR for `a`. GitHub decides the rest. If a
 required review or check is missing, `gh` fails and the bottom line shows
 why. After a merge or an approval, the list refreshes.
 
+A question or a message that does not fit on the bottom line wraps onto up to
+three lines, and the list is shorter while it shows. The hint is always one
+line.
+
 ## The selected PR
 
-The line above the key hints tells you more about the selected PR:
+The line above the key hints tells you more about the selected PR. When it
+does not fit, it wraps onto a second line:
 
 ```text
  fix/login → main · +120 −30 · 4 files · @maija · review required · behind main · 2 unresolved threads · bug, ui

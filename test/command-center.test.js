@@ -496,6 +496,27 @@ test("width and fit count emoji as two cells", () => {
   assert.equal(cc.fit("x", 0), "");
 });
 
+test("wrap breaks at the separator, then at spaces, then anywhere", () => {
+  const sep = " · ";
+  assert.deepEqual(cc.wrap("short", 20, 3), ["short"]);
+  assert.deepEqual(cc.wrap("", 20, 3), [""]);
+  // Lines break between the parts, and the separator does not start or end a line.
+  assert.deepEqual(cc.wrap("fix/login → main · +120 −30 · 4 files · @ann", 20, 3, sep), ["fix/login → main", "+120 −30 · 4 files", "@ann"]);
+  // A part longer than a line breaks at its spaces.
+  assert.deepEqual(cc.wrap("Merge #5 of acme/web: s squash · c merge", 20, 3, sep), ["Merge #5 of", "acme/web: s squash", "c merge"]);
+  // A word longer than a line breaks anywhere, by cells.
+  assert.deepEqual(cc.wrap("abcdefghij", 4, 3), ["abcd", "efgh", "ij"]);
+  assert.deepEqual(cc.wrap("✅✅✅", 4, 3), ["✅✅", "✅"]);
+  for (const line of cc.wrap("one two three four five six seven", 9, 9)) assert.ok(cc.width(line) <= 9, line);
+});
+
+test("wrap ends its last line with … when text is left over", () => {
+  assert.deepEqual(cc.wrap("aaa bbb ccc ddd eee", 7, 2), ["aaa bbb", "ccc dd…"]);
+  assert.deepEqual(cc.wrap("a b c d e f", 3, 2), ["a b", "c…"]);
+  assert.deepEqual(cc.wrap("anything", 0, 3), []);
+  assert.deepEqual(cc.wrap("anything", 10, 0), []);
+});
+
 test("keys reads arrows, mouse reports, Escape and plain keys", () => {
   const got = [...cc.keys("\x1b[Aj\x1b[<0;12;5M\x1b[<64;1;1M\x1b[99~\x1bq")];
   assert.deepEqual(got, [
@@ -703,7 +724,8 @@ test("M asks in red when you can bypass every ruleset that blocks the merge", as
 
   const q = await admin([baseline, gate("pull_requests_only")]);
   assert.equal(q.danger, true);
-  assert.equal(q.prompt, "ADMIN MERGE #5 of acme/web, past pr-gate on main: s squash · c merge commit · r rebase · any other key cancels");
+  // The keys come first, so a narrow pane cuts the explanation, not the keys.
+  assert.equal(q.prompt, "ADMIN MERGE #5 of acme/web: s squash · c merge commit · r rebase · any other key cancels · goes past pr-gate on main");
   assert.deepEqual([q.answers.s.method, q.answers.s.admin], ["squash", true]);
   assert.ok((await admin([gate("always")])).prompt);
   assert.equal((await admin([gate("never")], { ...blockedPr, canAdmin: true })).message, "Cannot merge #5 as admin: you cannot bypass pr-gate on main");
