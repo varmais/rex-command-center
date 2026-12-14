@@ -1385,6 +1385,15 @@ test("l opens a picker of the labels with their counts over the list, and takes 
   assert.deepEqual(numbers(s.items), [512, 509, 507], "the filter waits for ⏎");
 });
 
+test("the picker draws in the narrowest pane without throwing", () => {
+  const s = labelPane();
+  press(s, "l");
+  for (const w of [10, 11, 12, 13]) {
+    const lines = cc.body(w, 10, s);
+    assert.equal(lines.length, 4, `width ${w}`);
+  }
+});
+
 test("⏎ applies the labels, an issue must have all of them, and the header shows them", () => {
   const s = labelPane();
   press(s, "l", " ", "\r");

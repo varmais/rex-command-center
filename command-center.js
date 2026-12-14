@@ -2768,7 +2768,8 @@ function pickerLines(w, height, s) {
   if (p.at >= p.scroll + rows) p.scroll = p.at - rows + 1;
   p.scroll = Math.max(0, Math.min(p.scroll, p.options.length - rows));
   const countWidth = Math.max(...p.options.map((o) => String(o.count).length));
-  const nameWidth = Math.min(Math.max(...p.options.map((o) => width(o.name))), w - 10 - countWidth);
+  // At least 0: the narrowest pane leaves no room for the names.
+  const nameWidth = Math.max(0, Math.min(Math.max(...p.options.map((o) => width(o.name))), w - 10 - countWidth));
   p.options.slice(p.scroll, p.scroll + rows).forEach((o, i) => {
     const mark = p.on.includes(o.name) ? "[x]" : "[ ]";
     const name = fit(o.name, nameWidth);
