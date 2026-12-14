@@ -488,8 +488,9 @@ function demoPrs() {
 //   merge(pr, method, {admin})
 //   approve(pr)
 //   branchRules(repo, base)  → { rules, rulesets }: the rules of the branch
-//                              and the rulesets they come from, asked once
-//                              per repo and branch
+//                              and the rulesets of the rules that can block a
+//                              merge (see HARMLESS_RULES), asked once per
+//                              repo and branch
 //   open(pr)                 shows the PR in a browser
 //
 // Each method rejects with an Error whose message says why, in one line.
@@ -522,7 +523,7 @@ function githubCli({ run: runGh = gh, openUrl = (url) => run(REX, ["open", url],
       if (!rulesCache.has(key)) {
         const lookup = (async () => {
           const rules = JSON.parse(await send(["api", rulesPath(repo, base)]));
-          const ids = [...new Set(rules.map((r) => r.ruleset_id))];
+          const ids = [...new Set(rules.filter((r) => !HARMLESS_RULES.has(r.type)).map((r) => r.ruleset_id))];
           const rulesets = await Promise.all(ids.map(async (id) => JSON.parse(await send(["api", `repos/${repo}/rulesets/${id}`]))));
           return { rules, rulesets };
         })();
@@ -743,7 +744,7 @@ function listView(prs, { cfg, scope = "all", tabRepos = null, now = Date.now(), 
     groups,
     lines: buildLines(groups),
     ordered,
-    selected: ordered.length ? index : 0,
+    selected: ordered.length ? index : selected,
     selectedUrl: ordered.length ? ordered[index].url : selectedUrl,
     nextExpiryAt: nextExpiry(shown, cfg, now),
   };
@@ -1855,14 +1856,31 @@ function ask(prompt, choices, danger = false) {
 
 // A key that acts on the selected PR: show its question, or why it cannot
 // act. The question of `M` waits for GitHub. If you press another key
-// meanwhile, the question is out of date and does not show.
+// meanwhile, the question is out of date and does not show. If a refresh
+// lands meanwhile, the question is asked again with the PR as it is now,
+// so it cannot offer to merge a PR that merged in between.
 async function startAction(kind) {
-  const pr = ordered()[ui.selected];
+  let pr = ordered()[ui.selected];
   if (!pr) return;
   const input = ui.input;
-  if (kind === "admin") flash(`Checking whether you can bypass the rules of ${pr.base}…`);
-  const q = await question(kind, pr, { cfg: ui.cfg, github });
-  if (ui.input !== input) return;
+  const checking = `Checking whether you can bypass the rules of ${pr.base}…`;
+  if (kind === "admin") flash(checking);
+  let q = await question(kind, pr, { cfg: ui.cfg, github });
+  const now = ordered().find((p) => p.url === pr.url);
+  if (now && now !== pr) {
+    // The rules of the branch are cached, so this does not wait again.
+    pr = now;
+    q = await question(kind, pr, { cfg: ui.cfg, github });
+  }
+  if (ui.input !== input) {
+    if (ui.flash === checking) {
+      clearTimeout(ui.flashTimer);
+      ui.flash = "";
+      draw();
+    }
+    return;
+  }
+  if (!now) return flash(`#${pr.number} is no longer in the list`);
   if (q.message) return flash(q.message);
   const choices = Object.fromEntries(Object.entries(q.answers).map(([key, action]) => [key, () => runAction(action, pr)]));
   ask(q.prompt, choices, q.danger);

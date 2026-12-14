@@ -89,28 +89,30 @@ test("merge and approve run gh as you, and fail with what gh says", async () => 
   await assert.rejects(cc.githubCli({ run: refusing.run }).merge(pr, "squash"), /Pull request is not mergeable/);
 });
 
-test("branchRules reads the rules of a branch and their rulesets, once per repo and branch", async () => {
+test("branchRules reads the rules of a branch and the rulesets that can block a merge, once per repo and branch", async () => {
   const rules = [
     { type: "deletion", ruleset_id: 1 },
+    { type: "non_fast_forward", ruleset_id: 1 },
     { type: "pull_request", ruleset_id: 2 },
     { type: "required_status_checks", ruleset_id: 2 },
   ];
   const gh = fakeGh(([, path]) => {
     if (path.includes("/rules/branches/")) return { stdout: JSON.stringify(rules) };
     const id = Number(path.split("/").pop());
+    // Ruleset 1 only stops deletion and force pushes: it must not be needed.
+    if (id === 1) return failed("HTTP 404: Not Found");
     return { stdout: JSON.stringify({ id, name: `rs${id}`, current_user_can_bypass: "never" }) };
   });
   const github = cc.githubCli({ run: gh.run });
   const got = await github.branchRules("acme/web", "release/v1");
   assert.deepEqual(got.rules, rules);
-  assert.deepEqual(got.rulesets.map((r) => r.name), ["rs1", "rs2"]);
+  assert.deepEqual(got.rulesets.map((r) => r.name), ["rs2"]);
   assert.deepEqual(gh.calls.map((c) => c[1]), [
     "repos/acme/web/rules/branches/release/v1?per_page=100",
-    "repos/acme/web/rulesets/1",
     "repos/acme/web/rulesets/2",
   ]);
   await github.branchRules("acme/web", "release/v1");
-  assert.equal(gh.calls.length, 3);
+  assert.equal(gh.calls.length, 2);
 });
 
 test("branchRules forgets a lookup that failed", async () => {
@@ -302,9 +304,12 @@ test("listView keeps the selection on its PR, and on its place when the PR leave
   assert.deepEqual([gone.selected, gone.selectedUrl], [1, "u3"]);
   // ...or to the last PR, when it was the last.
   assert.deepEqual(view(prs, { selectedUrl: "gone", selected: 9 }).selectedUrl, "u4");
-  // With nothing to show, the selection waits for its PR to come back.
+  // With nothing to show, the selection keeps its PR and its place, for
+  // when PRs come back.
   const empty = view([], { selectedUrl: "u3", selected: 2 });
-  assert.deepEqual([empty.selected, empty.selectedUrl, empty.lines], [0, "u3", []]);
+  assert.deepEqual([empty.selected, empty.selectedUrl, empty.lines], [2, "u3", []]);
+  const back = view([pr(1), pr(2), pr(5), pr(6)], { selectedUrl: empty.selectedUrl, selected: empty.selected });
+  assert.deepEqual([back.selected, back.selectedUrl], [2, "u5"]);
 });
 
 test("listView counts expiry only for the PRs it shows", () => {
