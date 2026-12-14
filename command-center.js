@@ -717,6 +717,38 @@ function buildLines(groups) {
   return lines;
 }
 
+// The list as the screen shows it, from the PRs of the search. It drops the
+// merged PRs that are older than merged_minutes and the PRs out of scope,
+// groups the rest by section and repository, and places the selection.
+//
+//   prs                    the PRs of the search, in its order
+//   cfg                    the configuration (merged_minutes)
+//   scope, tabRepos        "all", or "repo" with the repositories of the tab
+//   now                    the time to drop merged PRs at
+//   selectedUrl, selected  the selected PR, and its place in the list
+//
+// Returns { groups, lines, ordered, selected, selectedUrl, nextExpiryAt }:
+// `ordered` is the order of the selection, and `nextExpiryAt` the time when
+// a PR that it shows leaves the list (0 for never). The selection stays on
+// its PR. When the PR is gone, it stays on its place, which the next PR
+// takes. With nothing to show, it keeps its URL, to go back to the PR when
+// it comes back.
+function listView(prs, { cfg, scope = "all", tabRepos = null, now = Date.now(), selectedUrl = "", selected = 0 }) {
+  const shown = inScope(freshPrs(prs, cfg, now), scope, tabRepos);
+  const groups = groupByRepo(shown);
+  const ordered = groups.flatMap((g) => g.prs);
+  const at = ordered.findIndex((pr) => pr.url === selectedUrl);
+  const index = at >= 0 ? at : Math.max(0, Math.min(ordered.length - 1, selected));
+  return {
+    groups,
+    lines: buildLines(groups),
+    ordered,
+    selected: ordered.length ? index : 0,
+    selectedUrl: ordered.length ? ordered[index].url : selectedUrl,
+    nextExpiryAt: nextExpiry(shown, cfg, now),
+  };
+}
+
 // The same for all rows, so that the columns line up: the mark columns that
 // a PR uses (a column that no PR uses is left out), the width of the widest
 // #number, and of the widest author of a PR by someone else.
@@ -828,15 +860,14 @@ async function printOnce(cfg) {
   let prs;
   try {
     ({ prs } = await github.search(cfg));
-    prs = freshPrs(prs, cfg);
   } catch (err) {
     process.stderr.write(`command-center: ${err.message}\n`);
     return 1;
   }
   const w = (process.stdout.columns || Number(process.env.COLUMNS) || 100) - 1;
-  const lines = buildLines(groupByRepo(prs));
-  for (const line of bodyLines(lines, columns(prs, w), w, -1)) process.stdout.write(`${line.trimEnd()}\n`);
-  if (!prs.length) process.stdout.write(`No pull requests match: ${cfg.query}\n`);
+  const { lines, ordered } = listView(prs, { cfg });
+  for (const line of bodyLines(lines, columns(ordered, w), w, -1)) process.stdout.write(`${line.trimEnd()}\n`);
+  if (!ordered.length) process.stdout.write(`No pull requests match: ${cfg.query}\n`);
   return 0;
 }
 
@@ -1154,7 +1185,9 @@ async function selectTabPr(windowId) {
   const before = ui.selectedUrl;
   const pr = await prOfTab(windowId);
   if (!pr || sync !== tabSync || ui.selectedUrl !== before) return;
-  select(ordered().indexOf(pr));
+  // By URL: a refresh during the lookup gives new PR objects, and a PR the
+  // list no longer shows leaves the selection where it is.
+  selectUrl(pr.url);
   draw();
 }
 
@@ -1344,21 +1377,31 @@ function flash(message) {
   draw();
 }
 
+// Select the PR with `url`, if the list shows it.
+function selectUrl(url) {
+  const at = ordered().findIndex((pr) => pr.url === url);
+  if (at >= 0) select(at);
+}
+
 // Lay the list out again from ui.prs, the scope and the repositories of the
-// tab. The selection stays on the same PR, also when it moved.
+// tab (see listView), and lay it out again when the next merged PR leaves.
 function relayout() {
   const now = Date.now();
-  ui.groups = groupByRepo(inScope(freshPrs(ui.prs, ui.cfg, now), ui.scope, ui.tabRepos));
-  ui.lines = buildLines(ui.groups);
-  const at = ordered().findIndex((pr) => pr.url === ui.selectedUrl);
-  select(at >= 0 ? at : ui.selected);
+  const view = listView(ui.prs, {
+    cfg: ui.cfg,
+    scope: ui.scope,
+    tabRepos: ui.tabRepos,
+    now,
+    selectedUrl: ui.selectedUrl,
+    selected: ui.selected,
+  });
+  ({ groups: ui.groups, lines: ui.lines, selected: ui.selected, selectedUrl: ui.selectedUrl } = view);
   clearTimeout(ui.expiryTimer);
-  const next = nextExpiry(ui.prs, ui.cfg, now);
-  if (next) {
+  if (view.nextExpiryAt) {
     ui.expiryTimer = setTimeout(() => {
       relayout();
       draw();
-    }, next - now + 50);
+    }, view.nextExpiryAt - now + 50);
   }
 }
 
@@ -2133,17 +2176,14 @@ if (require.main === module) {
     makeConfig,
     searchQuery,
     mergedQuery,
-    freshPrs,
-    nextExpiry,
+    listView,
     rulesPath,
     question,
     perform,
     reviewQuery,
     githubCli,
     githubDemo,
-    buildLines,
     detailLine,
-    inScope,
     scopeLabel,
     helpLines,
     ciState,
@@ -2158,6 +2198,5 @@ if (require.main === module) {
     fit,
     width,
     keys,
-    groupByRepo,
   };
 }

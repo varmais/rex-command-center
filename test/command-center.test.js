@@ -211,26 +211,106 @@ test("mergedQuery replaces open with merged in the last merged_minutes", () => {
   assert.equal(cc.mergedQuery(cc.makeConfig({ merged_minutes: 0 }), now), "");
 });
 
-test("freshPrs drops a merged PR merged_minutes after it merged, and nextExpiry says when", () => {
-  const now = Date.parse("2026-12-10T12:00:00.000Z");
-  const min = 60000;
+// The list view of `prs`: `opts` are listView's, with a config and a clock.
+const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const MIN = 60000;
+const view = (prs, opts = {}) => cc.listView(prs, { cfg: cc.makeConfig(opts.cfg || {}), now: NOW, ...opts });
+const numbers = (list) => list.map((p) => p.number);
+const pr = (number, extra = {}) => ({ number, url: `u${number}`, repo: "a/x", section: "mine", state: "OPEN", mergedAt: 0, ...extra });
+
+test("listView drops a merged PR merged_minutes after it merged, and says when the next one goes", () => {
   const prs = [
-    { number: 1, state: "OPEN", mergedAt: 0 },
-    { number: 2, state: "MERGED", mergedAt: now - 1 * min },
-    { number: 3, state: "MERGED", mergedAt: now - 6 * min },
-    { number: 4, state: "MERGED", mergedAt: 0 },
-    { number: 5, state: "MERGED", mergedAt: now - 4 * min },
+    pr(1),
+    pr(2, { state: "MERGED", mergedAt: NOW - 1 * MIN }),
+    pr(3, { state: "MERGED", mergedAt: NOW - 6 * MIN }),
+    pr(4, { state: "MERGED", mergedAt: 0 }),
+    pr(5, { state: "MERGED", mergedAt: NOW - 4 * MIN }),
   ];
-  const numbers = (list) => list.map((p) => p.number);
-  const cfg = cc.makeConfig({});
-  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now)), [1, 2, 4, 5]);
-  assert.equal(cc.nextExpiry(prs, cfg, now), now + 1 * min);
-  assert.deepEqual(numbers(cc.freshPrs(prs, cfg, now + 2 * min)), [1, 2, 4]);
-  assert.equal(cc.nextExpiry(prs, cfg, now + 2 * min), now + 4 * min);
-  assert.equal(cc.nextExpiry(prs, cfg, now + 5 * min), 0);
-  const off = cc.makeConfig({ merged_minutes: 0 });
-  assert.deepEqual(numbers(cc.freshPrs(prs, off, now)), [1, 2, 3, 4, 5]);
-  assert.equal(cc.nextExpiry(prs, off, now), 0);
+  const now = view(prs);
+  assert.deepEqual(numbers(now.ordered), [1, 2, 4, 5]);
+  assert.equal(now.nextExpiryAt, NOW + 1 * MIN);
+  const later = view(prs, { now: NOW + 2 * MIN });
+  assert.deepEqual(numbers(later.ordered), [1, 2, 4]);
+  assert.equal(later.nextExpiryAt, NOW + 4 * MIN);
+  assert.equal(view(prs, { now: NOW + 5 * MIN }).nextExpiryAt, 0);
+  const off = view(prs, { cfg: { merged_minutes: 0 } });
+  assert.deepEqual(numbers(off.ordered), [1, 2, 3, 4, 5]);
+  assert.equal(off.nextExpiryAt, 0);
+});
+
+test("listView groups PRs by section and repo, in the order of the search", () => {
+  const { groups, ordered } = view([pr(1, { repo: "a/x" }), pr(2, { repo: "b/y" }), pr(3, { repo: "a/x" })]);
+  assert.deepEqual(
+    groups.map((g) => [g.repo, numbers(g.prs)]),
+    [
+      ["a/x", [1, 3]],
+      ["b/y", [2]],
+    ],
+  );
+  assert.deepEqual(numbers(ordered), [1, 3, 2]);
+  const sections = view([pr(1, { section: "review" }), pr(2)]).groups;
+  assert.deepEqual(
+    sections.map((g) => [g.section, g.repo, g.prs.length]),
+    [
+      ["review", "a/x", 1],
+      ["mine", "a/x", 1],
+    ],
+  );
+});
+
+test("listView heads the sections only when review requests exist", () => {
+  assert.deepEqual(
+    view([pr(1), pr(2)]).lines.map((l) => l.kind),
+    ["repo", "pr", "pr"],
+  );
+  const { lines } = view([pr(3, { section: "review", repo: "b/y" }), pr(1), pr(2), pr(4, { repo: "c/z" })]);
+  assert.deepEqual(
+    lines.map((l) => (l.kind === "section" ? `${l.title} ${l.count}` : l.kind)),
+    ["Review requested 1", "repo", "pr", "gap", "Your pull requests 3", "repo", "pr", "pr", "gap", "repo", "pr"],
+  );
+  assert.deepEqual(
+    lines.filter((l) => l.kind === "pr").map((l) => [l.pr.number, l.index]),
+    [
+      [3, 0],
+      [1, 1],
+      [2, 2],
+      [4, 3],
+    ],
+  );
+});
+
+test("listView in repo scope keeps the PRs of the tab's repositories, or all", () => {
+  const prs = [pr(1, { repo: "Acme/Web" }), pr(2, { repo: "acme/api" }), pr(3, { repo: "acme/api", headRepo: "me/web" })];
+  const shown = (scope, tabRepos) => numbers(view(prs, { scope, tabRepos }).ordered);
+  assert.deepEqual(shown("repo", ["acme/web"]), [1]);
+  assert.deepEqual(shown("repo", ["me/web"]), [3]);
+  assert.deepEqual(shown("repo", ["acme/web", "acme/api"]), [1, 2, 3]);
+  assert.deepEqual(shown("repo", []), [1, 2, 3]);
+  assert.deepEqual(shown("repo", null), [1, 2, 3]);
+  assert.deepEqual(shown("all", ["acme/web"]), [1, 2, 3]);
+});
+
+test("listView keeps the selection on its PR, and on its place when the PR leaves", () => {
+  const prs = [pr(1), pr(2, { state: "MERGED", mergedAt: NOW - 4 * MIN }), pr(3), pr(4)];
+  // PR 3 is selected. PR 2 above it expires: the selection stays on PR 3.
+  const before = view(prs, { selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([before.selected, before.selectedUrl], [2, "u3"]);
+  const after = view(prs, { now: NOW + 2 * MIN, selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([after.selected, after.selectedUrl], [1, "u3"]);
+  // The selected PR expires: the selection goes to the PR that takes its place.
+  const gone = view(prs, { now: NOW + 2 * MIN, selectedUrl: "u2", selected: 1 });
+  assert.deepEqual([gone.selected, gone.selectedUrl], [1, "u3"]);
+  // ...or to the last PR, when it was the last.
+  assert.deepEqual(view(prs, { selectedUrl: "gone", selected: 9 }).selectedUrl, "u4");
+  // With nothing to show, the selection waits for its PR to come back.
+  const empty = view([], { selectedUrl: "u3", selected: 2 });
+  assert.deepEqual([empty.selected, empty.selectedUrl, empty.lines], [0, "u3", []]);
+});
+
+test("listView counts expiry only for the PRs it shows", () => {
+  const prs = [pr(1, { repo: "a/x" }), pr(2, { repo: "b/y", state: "MERGED", mergedAt: NOW - 1 * MIN })];
+  assert.equal(view(prs, { scope: "repo", tabRepos: ["a/x"] }).nextExpiryAt, 0);
+  assert.equal(view(prs).nextExpiryAt, NOW + 4 * MIN);
 });
 
 test("toPr reads when a PR merged", () => {
@@ -424,21 +504,6 @@ test("keys reads arrows, mouse reports, Escape and plain keys", () => {
   ]);
 });
 
-test("groupByRepo keeps the order of the search", () => {
-  const groups = cc.groupByRepo([
-    { repo: "a/x", number: 1 },
-    { repo: "b/y", number: 2 },
-    { repo: "a/x", number: 3 },
-  ]);
-  assert.deepEqual(
-    groups.map((g) => [g.repo, g.prs.map((p) => p.number)]),
-    [
-      ["a/x", [1, 3]],
-      ["b/y", [2]],
-    ],
-  );
-});
-
 test("makeConfig reads review_query and merge_method", () => {
   assert.equal(cc.makeConfig({}).review_query, "is:pr is:open review-requested:@me archived:false");
   assert.equal(cc.makeConfig({ review_query: "" }).review_query, "");
@@ -518,43 +583,6 @@ test("toPr reads the details of a PR", () => {
   assert.deepEqual(pr.labels, ["bug", "ui [31m"]);
   assert.equal(pr.mergeState, "BEHIND");
   assert.equal(pr.moreComments, true);
-});
-
-test("buildLines heads the sections only when review requests exist", () => {
-  const mine = [{ section: "mine", repo: "a/x", prs: [{ number: 1 }, { number: 2 }] }];
-  assert.deepEqual(
-    cc.buildLines(mine).map((l) => l.kind),
-    ["repo", "pr", "pr"],
-  );
-  const both = [{ section: "review", repo: "b/y", prs: [{ number: 3 }] }, ...mine, { section: "mine", repo: "c/z", prs: [{ number: 4 }] }];
-  const lines = cc.buildLines(both);
-  assert.deepEqual(
-    lines.map((l) => (l.kind === "section" ? `${l.title} ${l.count}` : l.kind)),
-    ["Review requested 1", "repo", "pr", "gap", "Your pull requests 3", "repo", "pr", "pr", "gap", "repo", "pr"],
-  );
-  assert.deepEqual(
-    lines.filter((l) => l.kind === "pr").map((l) => [l.pr.number, l.index]),
-    [
-      [3, 0],
-      [1, 1],
-      [2, 2],
-      [4, 3],
-    ],
-  );
-});
-
-test("groupByRepo keeps a repo in two sections apart", () => {
-  const groups = cc.groupByRepo([
-    { section: "review", repo: "a/x", number: 1 },
-    { section: "mine", repo: "a/x", number: 2 },
-  ]);
-  assert.deepEqual(
-    groups.map((g) => [g.section, g.repo, g.prs.length]),
-    [
-      ["review", "a/x", 1],
-      ["mine", "a/x", 1],
-    ],
-  );
 });
 
 test("detailLine says branch, size, author, review, merge state and labels", () => {
@@ -728,21 +756,6 @@ test("toPr reads the merge methods and the admin merge of a PR", () => {
 test("rulesPath keeps the slashes of a branch and encodes the rest", () => {
   assert.equal(cc.rulesPath("acme/web", "main"), "repos/acme/web/rules/branches/main?per_page=100");
   assert.equal(cc.rulesPath("acme/web", "release/v1#2"), "repos/acme/web/rules/branches/release/v1%232?per_page=100");
-});
-
-test("inScope keeps the PRs of the tab's repositories, or all", () => {
-  const prs = [
-    { number: 1, repo: "Acme/Web" },
-    { number: 2, repo: "acme/api" },
-    { number: 3, repo: "acme/api", headRepo: "me/web" },
-  ];
-  const numbers = (list) => list.map((p) => p.number);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web"])), [1]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["me/web"])), [3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", ["acme/web", "acme/api"])), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", [])), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "repo", null)), [1, 2, 3]);
-  assert.deepEqual(numbers(cc.inScope(prs, "all", ["acme/web"])), [1, 2, 3]);
 });
 
 test("scopeLabel says which repo the list shows", () => {
