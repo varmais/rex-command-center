@@ -29,25 +29,103 @@ const { readFileSync, writeFileSync, mkdirSync } = fs;
 const { homedir } = require("node:os");
 const { join } = require("node:path");
 
-const REX = process.env.REX_BIN || "rex";
-// The block that this list runs in. Rex sets REX_BLOCK in each terminal, and a
-// block keeps its ID when it moves to another tab.
-const OWN_BLOCK = process.env.REX_BLOCK || "";
-const DEMO = process.env.COMMAND_CENTER_DEMO === "1";
-const HOME = homedir();
-const CONFIG_PATH =
-  process.env.COMMAND_CENTER_CONFIG ||
-  join(process.env.XDG_CONFIG_HOME || join(HOME, ".config"), "rex", "command-center.toml");
-const STATE_DIR = join(process.env.XDG_STATE_HOME || join(HOME, ".local", "state"), "rex", "command-center");
-const WIDTH_PATH = join(STATE_DIR, "width.json");
-// Whether the list shows all PRs or the PRs of the repo of your tab (`f`).
-const SCOPE_PATH = join(STATE_DIR, "scope.json");
 const SNAPSHOT_LUA = join(__dirname, "lib", "snapshot.lua");
 const TERMINAL_FLAVOR = "com.superlogical.terminal.shell";
 // The label of the block of the list. `--open` finds the list by it.
 const TITLE = "Command Center";
 
-const argv = process.argv.slice(2);
+// ---------------------------------------------------------------------------
+// Settings
+//
+// Everything that the list takes from its environment, decided in one place
+// from an environment object and the arguments.
+// ---------------------------------------------------------------------------
+
+function settingsOf(env, args = [], { tty = false } = {}) {
+  const home = env.HOME || homedir();
+  // The pane that this list runs in. Rex sets REX_BLOCK in each terminal, and
+  // a pane keeps its ID when it moves to another tab.
+  const ownPane = env.REX_BLOCK || "";
+  const block = args.find((a) => a.startsWith("block="));
+  const rex = env.REX_BIN || "rex";
+  const demo = env.COMMAND_CENTER_DEMO === "1";
+  const configPath = env.COMMAND_CENTER_CONFIG || join(env.XDG_CONFIG_HOME || join(home, ".config"), "rex", "command-center.toml");
+  const stateHome = env.XDG_STATE_HOME || join(home, ".local", "state");
+  const claudeDir = env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  return {
+    mode: args.includes("--open") ? "open" : args.includes("--once") ? "once" : "run",
+    rex,
+    ownPane,
+    // The pane where you asked for the list: from an init.lua action
+    // (block=ID), or the terminal where you ran the command.
+    openBeside: block?.slice("block=".length) || ownPane,
+    demo,
+    home,
+    configPath,
+    stateDir: join(stateHome, "rex", "command-center"),
+    claudeDir,
+    color: !!tty,
+    // The width of `--once` when its output is not a terminal. 0 when not set.
+    columns: Number(env.COLUMNS) || 0,
+    // The environment of a pane that `--open` starts the list in. The pane
+    // gets the environment of the Rex server, not of this command, so it gets
+    // each setting as this command resolved it. Then the list reads the same
+    // config, remembers in the same folder and finds the same Claude Code
+    // sessions, whatever the server has.
+    paneEnv: {
+      REX_BIN: rex,
+      COMMAND_CENTER_DEMO: demo ? "1" : "0",
+      COMMAND_CENTER_CONFIG: configPath,
+      XDG_STATE_HOME: stateHome,
+      CLAUDE_CONFIG_DIR: claudeDir,
+    },
+  };
+}
+
+// The settings of this process, and what follows from them: the styles, the
+// GitHub port and the store. useSettings() sets them once, before anything
+// runs.
+let settings;
+let github;
+let store;
+
+function useSettings(s) {
+  settings = s;
+  ({ bold, dim, red, yellow, inverse } = stylesOf(s));
+  github = s.demo ? githubDemo() : githubCli();
+  store = storeIn(s.stateDir);
+}
+
+// ---------------------------------------------------------------------------
+// Store
+//
+// What the list remembers between runs: the scope and the width. Each value
+// is a JSON file of its own in the state folder, as { name: value }.
+// lib/follow.lua reads the width file too.
+// ---------------------------------------------------------------------------
+
+function storeIn(dir) {
+  const file = (name) => join(dir, `${name}.json`);
+  return {
+    file,
+    // The value, or `fallback` when the file is missing or bad.
+    recall(name, fallback) {
+      try {
+        return parseJson(readFileSync(file(name), "utf8"))?.[name] ?? fallback;
+      } catch {
+        return fallback;
+      }
+    },
+    remember(name, value) {
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file(name), JSON.stringify({ [name]: value }));
+      } catch {
+        // Not remembered: the next list starts with the default.
+      }
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Config
@@ -149,7 +227,7 @@ function makeConfig(user) {
 function loadConfig() {
   let user = {};
   try {
-    user = parseToml(readFileSync(CONFIG_PATH, "utf8"));
+    user = parseToml(readFileSync(settings.configPath, "utf8"));
   } catch {
     // No config file is the normal case. Every key has a default.
   }
@@ -502,7 +580,7 @@ function demoPrs() {
 
 // `run(args)` runs gh and resolves { error, stdout, stderr }. `openUrl(url)`
 // shows a URL on the computer of the Rex app and resolves { error }.
-function githubCli({ run: runGh = gh, openUrl = (url) => run(REX, ["open", url], { timeout: 15000 }) } = {}) {
+function githubCli({ run: runGh = gh, openUrl = (url) => run(settings.rex, ["open", url], { timeout: 15000 }) } = {}) {
   // Sends `args` to gh, and rejects with what gh says when it fails.
   const send = async (args) => {
     const r = await runGh(args);
@@ -589,9 +667,6 @@ async function searchWith(runGh, cfg, now) {
   if (r.error) throw new Error(ghError(r));
   return { prs: combinePrs(body.data, cfg), hidden: hiddenCount(body.data) };
 }
-
-// The port that the list uses.
-const github = DEMO ? githubDemo() : githubCli();
 
 // PRs grouped by section and repository, in the order that the search gave
 // them: in each section, the repo with the most recently updated PR comes
@@ -693,15 +768,20 @@ function pad(str, cells) {
   return str + " ".repeat(Math.max(0, cells - width(str)));
 }
 
-// Each style closes with its own off code, not a full reset, so a dim title
-// in the selected (reversed) row stays reversed.
-const COLOR = !!process.stdout.isTTY;
-const style = (on, off) => (s) => (COLOR && s ? `\x1b[${on}m${s}\x1b[${off}m` : s);
-const bold = style(1, 22);
-const dim = style(2, 22);
-const red = style(31, 39);
-const yellow = style(33, 39);
-const inverse = style(7, 27);
+// The styles of the text, with colour or without, as `settings` say. Each
+// style closes with its own off code, not a full reset, so a dim title in the
+// selected (reversed) row stays reversed.
+function stylesOf({ color }) {
+  const style = (on, off) => (s) => (color && s ? `\x1b[${on}m${s}\x1b[${off}m` : s);
+  return { bold: style(1, 22), dim: style(2, 22), red: style(31, 39), yellow: style(33, 39), inverse: style(7, 27) };
+}
+
+// The styles in use. useSettings() sets them from the settings.
+let bold;
+let dim;
+let red;
+let yellow;
+let inverse;
 
 function age(ms) {
   const m = Math.floor(Math.max(0, Date.now() - ms) / 60000);
@@ -902,7 +982,7 @@ async function printOnce(cfg) {
     process.stderr.write(`command-center: ${err.message}\n`);
     return 1;
   }
-  const w = (process.stdout.columns || Number(process.env.COLUMNS) || 100) - 1;
+  const w = (process.stdout.columns || settings.columns || 100) - 1;
   const { lines, ordered } = listView(prs, { cfg });
   for (const line of bodyLines(lines, columns(ordered, w), w, -1)) process.stdout.write(`${line.trimEnd()}\n`);
   if (!ordered.length) process.stdout.write(`No pull requests match: ${cfg.query}\n`);
@@ -914,7 +994,7 @@ async function printOnce(cfg) {
 // ---------------------------------------------------------------------------
 
 function rexSync(args) {
-  return spawnSync(REX, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000 });
+  return spawnSync(settings.rex, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000 });
 }
 
 function parseJson(text) {
@@ -932,14 +1012,14 @@ function apiSync(method, params) {
 }
 
 async function api(method, params) {
-  const r = await run(REX, ["api", "call", method, JSON.stringify(params)], { encoding: "utf8", timeout: 15000, maxBuffer: 16 << 20 });
+  const r = await run(settings.rex, ["api", "call", method, JSON.stringify(params)], { encoding: "utf8", timeout: 15000, maxBuffer: 16 << 20 });
   return r.error ? null : parseJson(r.stdout);
 }
 
 // Every session, tab and pane, with the folder and agent of each pane, from
 // lib/snapshot.lua. One `rex do` reads all of it.
 async function snapshot() {
-  const r = await run(REX, ["do", SNAPSHOT_LUA], { encoding: "utf8", timeout: 15000, maxBuffer: 64 << 20 });
+  const r = await run(settings.rex, ["do", SNAPSHOT_LUA], { encoding: "utf8", timeout: 15000, maxBuffer: 64 << 20 });
   if (r.error) return { sessions: [] };
   const line = `${r.stdout}`.trim().split(/\r?\n/).pop();
   return parseJson(line) || { sessions: [] };
@@ -984,24 +1064,6 @@ function splitRatio(listCols, targetCols) {
   return Math.max(0.25, Math.min(0.8, 1 - listCols / targetCols));
 }
 
-// The width that you gave the list, in columns. 0 when it is not known.
-function rememberedWidth() {
-  try {
-    return Number(parseJson(readFileSync(WIDTH_PATH, "utf8"))?.width) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function rememberWidth(cols) {
-  try {
-    mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(WIDTH_PATH, JSON.stringify({ width: cols }));
-  } catch {
-    // Not remembered: the next move uses the default width.
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Tabs
 //
@@ -1011,7 +1073,6 @@ function rememberWidth(cols) {
 // so you go to the tab named after the PR that you clicked.
 // ---------------------------------------------------------------------------
 
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude");
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 
 // The output of a command, or "" when it fails: here a failure only means
@@ -1032,14 +1093,14 @@ function claudeCwd(block) {
   let id = "";
   let launch = "";
   try {
-    const meta = JSON.parse(readFileSync(join(CLAUDE_DIR, "sessions", `${block.agent_pid}.json`), "utf8"));
+    const meta = JSON.parse(readFileSync(join(settings.claudeDir, "sessions", `${block.agent_pid}.json`), "utf8"));
     id = meta.sessionId || "";
     launch = meta.cwd || "";
   } catch {
     return "";
   }
   if (!/^[\w-]+$/.test(id)) return "";
-  const projects = join(CLAUDE_DIR, "projects");
+  const projects = join(settings.claudeDir, "projects");
   let file = launch ? join(projects, launch.replace(/[^a-zA-Z0-9]/g, "-"), `${id}.jsonl`) : "";
   if (!file || !fs.existsSync(file)) {
     file = "";
@@ -1152,7 +1213,7 @@ function withCheckouts(panes) {
   const looks = new Map();
   return Promise.all(
     panes.map(async (pane) => {
-      const dir = pane.block_id !== OWN_BLOCK && !pane.remote && (claudeCwd(pane) || pane.cwd);
+      const dir = pane.block_id !== settings.ownPane && !pane.remote && (claudeCwd(pane) || pane.cwd);
       if (!dir) return { pane, branches: [], repos: [] };
       if (!looks.has(dir)) looks.set(dir, checkout(dir));
       return { pane, ...(await looks.get(dir)) };
@@ -1172,7 +1233,7 @@ function worksOn({ branches, repos }, pr) {
 // session, so ask again each time.
 function ownSession(snap) {
   for (const s of snap?.sessions || []) {
-    for (const w of s.windows || []) if ((w.blocks || []).some((b) => b.block_id === OWN_BLOCK)) return s;
+    for (const w of s.windows || []) if ((w.blocks || []).some((b) => b.block_id === settings.ownPane)) return s;
   }
   return null;
 }
@@ -1218,7 +1279,7 @@ async function prOfTab(windowId) {
 let tabSync = 0;
 
 async function selectTabPr(windowId) {
-  if (DEMO || !OWN_BLOCK) return;
+  if (settings.demo || !settings.ownPane) return;
   const sync = ++tabSync;
   const before = ui.selectedUrl;
   const pr = await prOfTab(windowId);
@@ -1236,15 +1297,15 @@ async function selectTabPr(windowId) {
 // stays as it is: a change there can move the view of somebody else.
 async function showTab(tab, sessionId) {
   if (tab.session_id === sessionId) {
-    return run(REX, followArgs([`tab=${tab.window_id}`]), { encoding: "utf8", timeout: 15000 });
+    return run(settings.rex, followArgs([`tab=${tab.window_id}`]), { encoding: "utf8", timeout: 15000 });
   }
-  const list = await run(REX, ["client", "ls", "--json"], { encoding: "utf8", timeout: 10000 });
+  const list = await run(settings.rex, ["client", "ls", "--json"], { encoding: "utf8", timeout: 10000 });
   const clients = parseJson(list.stdout)?.clients || [];
   const app = clients.find(
     (c) => c.info?.kind === "app" && c.connection_state !== "lost" && (c.session_ids || []).includes(sessionId),
   );
   if (!app) return null;
-  return run(REX, ["-C", app.client_id, "do", "session.select", `session_id=${tab.session_id}`, `window_id=${tab.window_id}`], {
+  return run(settings.rex, ["-C", app.client_id, "do", "session.select", `session_id=${tab.session_id}`, `window_id=${tab.window_id}`], {
     encoding: "utf8",
     timeout: 10000,
   });
@@ -1256,7 +1317,7 @@ async function showTab(tab, sessionId) {
 let tabLookup = 0;
 
 async function goToTab(pr) {
-  if (DEMO || !OWN_BLOCK) return; // made-up PRs have no tab
+  if (settings.demo || !settings.ownPane) return; // made-up PRs have no tab
   const lookup = ++tabLookup;
   const tab = await tabFor(pr);
   if (!tab || lookup !== tabLookup) return;
@@ -1265,7 +1326,7 @@ async function goToTab(pr) {
 }
 
 async function ownBlockSession() {
-  const r = await run(REX, ["block", "inspect", OWN_BLOCK, "-s", OWN_BLOCK, "--json"], { encoding: "utf8", timeout: 10000 });
+  const r = await run(settings.rex, ["block", "inspect", settings.ownPane, "-s", settings.ownPane, "--json"], { encoding: "utf8", timeout: 10000 });
   return parseJson(r.stdout)?.session_id || "";
 }
 
@@ -1288,10 +1349,10 @@ function followArgs(extra = []) {
   return [
     "do",
     "-s",
-    OWN_BLOCK,
+    settings.ownPane,
     FOLLOW_LUA,
-    `block=${OWN_BLOCK}`,
-    `width_file=${WIDTH_PATH}`,
+    `block=${settings.ownPane}`,
+    `width_file=${store.file("width")}`,
     `follow=${ui.cfg.follow}`,
     ...extra,
   ];
@@ -1301,8 +1362,8 @@ function followArgs(extra = []) {
 // line, and the list selects the PR of the new tab. When the script stops
 // (when the Rex server restarts, for example), the list starts it again.
 function watchTabs() {
-  if (!OWN_BLOCK || DEMO) return;
-  const child = spawn(REX, followArgs(), { stdio: ["ignore", "pipe", "ignore"] });
+  if (!settings.ownPane || settings.demo) return;
+  const child = spawn(settings.rex, followArgs(), { stdio: ["ignore", "pipe", "ignore"] });
   follower = { child, follow: ui.cfg.follow };
   let buffer = "";
   child.stdout.setEncoding("utf8");
@@ -1341,14 +1402,15 @@ let widthTimer = null;
 function noteWidth() {
   clearTimeout(widthTimer);
   widthTimer = setTimeout(async () => {
-    if (DEMO || !OWN_BLOCK) return;
+    if (settings.demo || !settings.ownPane) return;
     const sessionId = await ownBlockSession();
     const view = sessionId && (await api("session.view", { session_id: sessionId }));
-    const mine = (view?.windows || []).find((w) => blocksOf(w).includes(OWN_BLOCK));
+    const mine = (view?.windows || []).find((w) => blocksOf(w).includes(settings.ownPane));
     if (!mine || blocksOf(mine).length < 2 || mine.zoomed_block_id) return;
-    const r = await run(REX, ["block", "call", "-s", OWN_BLOCK, "-b", OWN_BLOCK, "size", "{}"], { encoding: "utf8", timeout: 10000 });
+    const own = settings.ownPane;
+    const r = await run(settings.rex, ["block", "call", "-s", own, "-b", own, "size", "{}"], { encoding: "utf8", timeout: 10000 });
     const size = parseJson(r.stdout);
-    if (size?.columns && (size.desired || []).length) rememberWidth(size.columns);
+    if (size?.columns && (size.desired || []).length) store.remember("width", size.columns);
   }, 500);
 }
 
@@ -1582,7 +1644,7 @@ function helpNow() {
     ["Merge", `${cfg.merge_method} is offered first`],
     ["Refresh", `every ${cfg.refresh_seconds} seconds`],
     ["Follow", cfg.follow ? "moves to the tab you go to" : "stays in its tab"],
-    ["Config", CONFIG_PATH.replace(HOME, "~")],
+    ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
 
@@ -1668,7 +1730,7 @@ function openSelected() {
 // you are in: the repositories of the remotes of each checkout in the tab.
 // When you go to another tab, the list looks again. A tab with no checkout
 // shows all PRs, and the header says so. The list remembers the choice in
-// ~/.local/state/rex/command-center/scope.json.
+// the store.
 // ---------------------------------------------------------------------------
 
 // The PRs that the list shows. In "repo" scope, a PR counts when its
@@ -1687,29 +1749,12 @@ function scopeLabel(scope, repos) {
   return repos.length > 1 ? `${repos[0]} +${repos.length - 1}` : repos[0];
 }
 
-function rememberedScope() {
-  try {
-    return parseJson(readFileSync(SCOPE_PATH, "utf8"))?.scope === "repo" ? "repo" : "all";
-  } catch {
-    return "all";
-  }
-}
-
-function rememberScope(scope) {
-  try {
-    mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(SCOPE_PATH, JSON.stringify({ scope }));
-  } catch {
-    // Not remembered: the next list shows all PRs.
-  }
-}
-
 // The repositories of the checkouts in tab `windowId` (without an ID, the
 // tab you are in), in lower case, those of the focused pane first. [] when
 // no pane of the tab is in a git checkout.
 async function reposOfTab(windowId) {
-  if (DEMO) return ["acme/api-server"];
-  if (!OWN_BLOCK) return [];
+  if (settings.demo) return ["acme/api-server"];
+  if (!settings.ownPane) return [];
   const snap = await snapshot();
   const id = windowId || ownSession(snap)?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
@@ -1739,7 +1784,7 @@ async function onTab(windowId) {
 
 async function toggleScope() {
   ui.scope = ui.scope === "repo" ? "all" : "repo";
-  rememberScope(ui.scope);
+  store.remember("scope", ui.scope);
   if (ui.scope === "all") {
     relayout();
     return flash("Showing all PRs");
@@ -2138,7 +2183,7 @@ function runPane() {
   // The ages and the "updated" clock get old between refreshes.
   setInterval(draw, 30000).unref();
 
-  ui.scope = rememberedScope();
+  ui.scope = store.recall("scope", "all") === "repo" ? "repo" : "all";
   refresh();
   if (ui.scope === "repo") syncTabRepos();
   watchTabs();
@@ -2149,12 +2194,6 @@ function runPane() {
 // ---------------------------------------------------------------------------
 // --open: open the list, or focus it if it is open
 // ---------------------------------------------------------------------------
-
-// The value of a KEY=VALUE argument.
-function argValue(key) {
-  const a = argv.find((x) => x.startsWith(`${key}=`));
-  return a ? a.slice(key.length + 1) : "";
-}
 
 // The command line of a process, or "" when it is not known.
 function commandOf(pid) {
@@ -2184,10 +2223,9 @@ function listBlocks(sessionId, view) {
 }
 
 function openPane() {
-  // The pane where you asked for the list: from an init.lua action
-  // (block=ID), or from the terminal where you ran the command. Outside Rex,
-  // the focused pane of the active tab of the first session.
-  let from = argValue("block") || process.env.REX_BLOCK || "";
+  // The pane where you asked for the list. Outside Rex, the focused pane of
+  // the active tab of the first session.
+  let from = settings.openBeside;
   if (!from) from = parseJson(rexSync(["window", "inspect", "--json"]).stdout)?.focused_block_id || "";
   // A block ID also names its session. Without -s, rex looks only in the
   // session of REX_BLOCK.
@@ -2213,7 +2251,8 @@ function openPane() {
   const window = view.windows.find((w) => w.window_id === windowId);
   const anchor = rightEdge(window) || from;
   const size = parseJson(rexSync(["block", "call", "-s", anchor, "-b", anchor, "size", "{}"]).stdout);
-  const ratio = splitRatio(rememberedWidth(), size?.columns);
+  // The width that you gave the list, in columns, if the store knows it.
+  const ratio = splitRatio(Number(store.recall("width", 0)) || 0, size?.columns);
   const opened = apiSync("session.new_split", {
     session_id: sessionId,
     anchor_id: anchor,
@@ -2228,13 +2267,9 @@ function openPane() {
         options: {
           // The full path of node: the PATH of the Rex server can be short.
           command: [process.execPath, __filename],
-          cwd: HOME,
+          cwd: settings.home,
           // The new pane does not get the environment of this command.
-          env: {
-            REX_BIN: REX,
-            ...(DEMO ? { COMMAND_CENTER_DEMO: "1" } : {}),
-            ...(process.env.COMMAND_CENTER_CONFIG ? { COMMAND_CENTER_CONFIG: CONFIG_PATH } : {}),
-          },
+          env: settings.paneEnv,
         },
       },
     },
@@ -2249,17 +2284,24 @@ function openPane() {
 }
 
 async function main() {
-  if (argv.includes("--open")) process.exit(openPane());
-  if (argv.includes("--once") || !process.stdin.isTTY || !process.stdout.isTTY) {
+  if (settings.mode === "open") process.exit(openPane());
+  if (settings.mode === "once" || !process.stdin.isTTY || !process.stdout.isTTY) {
     process.exit(await printOnce(loadConfig()));
   }
   runPane();
 }
 
 if (require.main === module) {
+  useSettings(settingsOf(process.env, process.argv.slice(2), { tty: process.stdout.isTTY }));
   main();
 } else {
+  // A test gets the settings of an empty environment: no Rex, no demo, no
+  // colour. It passes its own settings to what it tests.
+  useSettings(settingsOf({}));
   module.exports = {
+    settingsOf,
+    storeIn,
+    stylesOf,
     parseToml,
     makeConfig,
     searchQuery,

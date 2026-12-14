@@ -132,7 +132,8 @@ These rules find the tab of a PR:
 - During a rebase, HEAD is detached. The branch of the rebase counts.
 - Claude Code can move a session into a worktree, but its process stays in
   the folder where it started. The list reads the real folder from the
-  transcript of the session.
+  transcript of the session, in `~/.claude`, or in `CLAUDE_CONFIG_DIR` if you
+  set it.
 - A tab in the session of the list wins over a tab in another session. In one
   session, a tab where an agent has the branch wins over a tab with only a
   shell.
@@ -158,8 +159,8 @@ branch is in the fork of the tab. When you go to another tab, the list looks
 again. A tab with no checkout shows all PRs, and the header says so.
 
 The list remembers the choice in
-`~/.local/state/rex/command-center/scope.json`, so a new list starts the same
-way.
+`~/.local/state/rex/command-center/scope.json` (under `XDG_STATE_HOME` if you
+set it), so a new list starts the same way.
 
 ## Merge and approve
 
@@ -312,8 +313,9 @@ PRs of these repositories do not use up any of the 50 results. GitHub ignores
 a name that matches no repository.
 
 The list reads the configuration file again at each refresh. So a change
-shows without a new list. To use another file, set `COMMAND_CENTER_CONFIG` to
-its path.
+shows without a new list. The file is `rex/command-center.toml` in
+`XDG_CONFIG_HOME` if you set it. To use another file, set
+`COMMAND_CENTER_CONFIG` to its path.
 
 ## How it works
 
@@ -344,13 +346,21 @@ its path.
   does not start a process for each API call, so a move takes some
   milliseconds.
 - **The width.** The list saves its width in columns in
-  `~/.local/state/rex/command-center/width.json`. It saves the width only when
-  it shares its tab, the tab is not zoomed, and a Rex app shows it. A terminal
-  that no app shows has 80 columns, and that is not your width.
+  `~/.local/state/rex/command-center/width.json` (under `XDG_STATE_HOME` if
+  you set it). It saves the width only when it shares its tab, the tab is not
+  zoomed, and a Rex app shows it. A terminal that no app shows has 80
+  columns, and that is not your width.
 - **Its own pane.** Rex sets `REX_BLOCK` in each terminal, and a block keeps
   its ID when it moves to another tab. So the list always knows its pane. The
   pane has the label `Command Center`. `open` finds the list by this label and
   by its process.
+- **The environment.** The list reads its environment once, when it starts.
+  A pane that `open` starts gets the environment of the Rex server, not of
+  your shell. So `open` gives the new pane the rex command, demo mode, the
+  configuration file, the state folder and the Claude Code folder as your
+  shell has them. Then `once`, `open` and the list use the same files, also
+  when you set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `CLAUDE_CONFIG_DIR` only
+  in your shell.
 - **After a restart.** If Rex brings back the pane of the list as a shell with
   the label `Command Center`, `open` starts a new list and closes that shell.
 - **Short PATH.** The Rex server runs an action with a short `PATH`, such as

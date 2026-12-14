@@ -801,3 +801,144 @@ test("helpLines lists every key, the marks and the configuration, within the wid
   assert.ok(text.includes("is:pr is:open author:@me archived:false"));
   for (const line of lines) assert.ok(cc.width(line) <= 70, line);
 });
+
+// Settings: what the list takes from its environment. A home folder in the
+// environment, so that the paths do not depend on the machine.
+const home = { HOME: "/home/ann" };
+
+test("settings without overrides: rex on the PATH, no pane, no demo, the usual folders, no colour", () => {
+  const s = cc.settingsOf(home);
+  assert.equal(s.rex, "rex");
+  assert.equal(s.ownPane, "");
+  assert.equal(s.demo, false);
+  assert.equal(s.home, "/home/ann");
+  assert.equal(s.configPath, "/home/ann/.config/rex/command-center.toml");
+  assert.equal(s.stateDir, "/home/ann/.local/state/rex/command-center");
+  assert.equal(s.claudeDir, "/home/ann/.claude");
+  assert.equal(s.color, false);
+  assert.equal(s.columns, 0);
+  assert.equal(s.mode, "run");
+});
+
+test("settings take each override from the environment", () => {
+  const s = cc.settingsOf({
+    ...home,
+    REX_BIN: "/opt/rex/bin/rex",
+    REX_BLOCK: "b-7",
+    COMMAND_CENTER_DEMO: "1",
+    XDG_CONFIG_HOME: "/xdg/config",
+    XDG_STATE_HOME: "/xdg/state",
+    CLAUDE_CONFIG_DIR: "/claude",
+  });
+  assert.equal(s.rex, "/opt/rex/bin/rex");
+  assert.equal(s.ownPane, "b-7");
+  assert.equal(s.demo, true);
+  assert.equal(s.configPath, "/xdg/config/rex/command-center.toml");
+  assert.equal(s.stateDir, "/xdg/state/rex/command-center");
+  assert.equal(s.claudeDir, "/claude");
+  assert.equal(cc.settingsOf({ ...home, COLUMNS: "132" }).columns, 132);
+  // COMMAND_CENTER_CONFIG names the file, and wins over XDG_CONFIG_HOME.
+  assert.equal(cc.settingsOf({ ...home, XDG_CONFIG_HOME: "/xdg/config", COMMAND_CENTER_CONFIG: "/etc/cc.toml" }).configPath, "/etc/cc.toml");
+  // Only "1" turns demo mode on.
+  assert.equal(cc.settingsOf({ ...home, COMMAND_CENTER_DEMO: "0" }).demo, false);
+});
+
+test("settings take the mode and the pane to open beside from the arguments", () => {
+  assert.equal(cc.settingsOf(home, ["--open"]).mode, "open");
+  assert.equal(cc.settingsOf(home, ["--once"]).mode, "once");
+  // block=ID comes from an init.lua action; without it, the list opens beside
+  // the pane where you ran the command.
+  assert.equal(cc.settingsOf({ ...home, REX_BLOCK: "b-1" }, ["--open", "block=b-2"]).openBeside, "b-2");
+  assert.equal(cc.settingsOf({ ...home, REX_BLOCK: "b-1" }, ["--open"]).openBeside, "b-1");
+  assert.equal(cc.settingsOf(home, ["--open"]).openBeside, "");
+});
+
+test("a new pane gets the environment that makes the opened list use the folders of the shell", () => {
+  // You set the folders in your shell only. The Rex server, whose
+  // environment the new pane otherwise gets, has none of them, or others.
+  const shell = cc.settingsOf(
+    {
+      ...home,
+      REX_BIN: "/opt/rex/bin/rex",
+      REX_BLOCK: "b-1",
+      COMMAND_CENTER_DEMO: "1",
+      XDG_CONFIG_HOME: "/xdg/config",
+      XDG_STATE_HOME: "/xdg/state",
+      CLAUDE_CONFIG_DIR: "/claude",
+    },
+    ["--open"],
+  );
+  for (const server of [home, { ...home, XDG_CONFIG_HOME: "/srv/config", XDG_STATE_HOME: "/srv/state", CLAUDE_CONFIG_DIR: "/srv/claude" }]) {
+    // Rex sets REX_BLOCK in the new pane.
+    const list = cc.settingsOf({ ...server, ...shell.paneEnv, REX_BLOCK: "b-9" });
+    assert.equal(list.rex, "/opt/rex/bin/rex");
+    assert.equal(list.demo, true);
+    assert.equal(list.configPath, "/xdg/config/rex/command-center.toml");
+    assert.equal(list.stateDir, "/xdg/state/rex/command-center");
+    assert.equal(list.claudeDir, "/claude");
+    assert.equal(list.mode, "run");
+  }
+  // Without overrides, the list resolves the usual folders, also when the
+  // server has others.
+  const plain = cc.settingsOf(home, ["--open"]);
+  const list = cc.settingsOf({ ...home, XDG_STATE_HOME: "/srv/state", CLAUDE_CONFIG_DIR: "/srv/claude", ...plain.paneEnv });
+  assert.equal(list.demo, false);
+  assert.equal(list.configPath, "/home/ann/.config/rex/command-center.toml");
+  assert.equal(list.stateDir, "/home/ann/.local/state/rex/command-center");
+  assert.equal(list.claudeDir, "/home/ann/.claude");
+  // The pane does not get its own pane from the shell.
+  assert.equal(shell.paneEnv.REX_BLOCK, undefined);
+});
+
+// A new temporary folder, removed when test `t` ends.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "command-center-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("the store remembers a value in a folder that it creates, and gives it back", (t) => {
+  const dir = path.join(tempDir(t), "rex", "command-center");
+  const store = cc.storeIn(dir);
+  assert.equal(store.recall("width", 0), 0);
+  store.remember("width", 72);
+  store.remember("scope", "repo");
+  assert.equal(store.recall("width", 0), 72);
+  assert.equal(cc.storeIn(dir).recall("scope", "all"), "repo");
+  // lib/follow.lua reads the width from this file, in this form.
+  assert.equal(store.file("width"), path.join(dir, "width.json"));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "width.json"), "utf8")), { width: 72 });
+});
+
+test("the store falls back to the default on a bad file, and ignores a write that fails", (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, "scope.json"), "{not json");
+  fs.writeFileSync(path.join(dir, "width.json"), "{}");
+  const store = cc.storeIn(dir);
+  assert.equal(store.recall("scope", "all"), "all");
+  assert.equal(store.recall("width", 0), 0);
+  // The state folder cannot be made: a file has its name.
+  const blocked = path.join(dir, "scope.json", "rex");
+  assert.doesNotThrow(() => cc.storeIn(blocked).remember("scope", "repo"));
+  assert.equal(cc.storeIn(blocked).recall("scope", "all"), "all");
+});
+
+test("colour is on in a terminal and off elsewhere, and reaches the styled text", () => {
+  const on = cc.settingsOf(home, [], { tty: true });
+  const off = cc.settingsOf(home, [], { tty: false });
+  assert.equal(on.color, true);
+  assert.equal(off.color, false);
+  const lit = cc.stylesOf(on);
+  assert.equal(lit.bold("Keys"), "\x1b[1mKeys\x1b[22m");
+  assert.equal(lit.dim("draft"), "\x1b[2mdraft\x1b[22m");
+  assert.equal(lit.red("ADMIN"), "\x1b[31mADMIN\x1b[39m");
+  assert.equal(lit.yellow("Merge?"), "\x1b[33mMerge?\x1b[39m");
+  assert.equal(lit.inverse("#5"), "\x1b[7m#5\x1b[27m");
+  // Empty text gets no codes.
+  assert.equal(lit.dim(""), "");
+  const plain = cc.stylesOf(off);
+  for (const name of ["bold", "dim", "red", "yellow", "inverse"]) assert.equal(plain[name]("Keys"), "Keys");
+});
