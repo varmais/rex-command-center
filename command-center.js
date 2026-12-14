@@ -476,13 +476,93 @@ function demoPrs() {
   ];
 }
 
-// { prs, hidden }: the PRs of the list, and how many the searches found
-// beyond the PRs that came back.
-async function fetchPrs(cfg) {
-  if (DEMO) return { prs: demoPrs(), hidden: 0 };
-  const merged = mergedQuery(cfg);
+// ---------------------------------------------------------------------------
+// The GitHub port
+//
+// Everything the list asks of GitHub or sends to it goes through one
+// interface:
+//
+//   search(cfg, now)         → { prs, hidden }: the PRs of the list, and how
+//                              many the searches found beyond the PRs that
+//                              came back
+//   merge(pr, method, {admin})
+//   approve(pr)
+//   branchRules(repo, base)  → { rules, rulesets }: the rules of the branch
+//                              and the rulesets they come from, asked once
+//                              per repo and branch
+//   open(pr)                 shows the PR in a browser
+//
+// Each method rejects with an Error whose message says why, in one line.
+// Two adapters: githubCli runs `gh` as you, and githubDemo lists made-up PRs
+// and rejects every action with `notSent`. The tests give githubCli a fake
+// `gh` and a recorded response, so the query and its parser are tested
+// together.
+// ---------------------------------------------------------------------------
+
+// `run(args)` runs gh and resolves { error, stdout, stderr }. `openUrl(url)`
+// shows a URL on the computer of the Rex app and resolves { error }.
+function githubCli({ run: runGh = gh, openUrl = (url) => run(REX, ["open", url], { timeout: 15000 }) } = {}) {
+  // Sends `args` to gh, and rejects with what gh says when it fails.
+  const send = async (args) => {
+    const r = await runGh(args);
+    if (r.error) throw new Error(ghError(r));
+    return r.stdout;
+  };
+  const rulesCache = new Map();
+  return {
+    search: (cfg, now = Date.now()) => searchWith(runGh, cfg, now),
+    async merge(pr, method, { admin = false } = {}) {
+      await send(["pr", "merge", pr.url, `--${method}`, ...(admin ? ["--admin"] : [])]);
+    },
+    async approve(pr) {
+      await send(["pr", "review", pr.url, "--approve"]);
+    },
+    branchRules(repo, base) {
+      const key = `${repo}\n${base}`;
+      if (!rulesCache.has(key)) {
+        const lookup = (async () => {
+          const rules = JSON.parse(await send(["api", rulesPath(repo, base)]));
+          const ids = [...new Set(rules.map((r) => r.ruleset_id))];
+          const rulesets = await Promise.all(ids.map(async (id) => JSON.parse(await send(["api", `repos/${repo}/rulesets/${id}`]))));
+          return { rules, rulesets };
+        })();
+        // A lookup that fails is forgotten, so the next one asks again.
+        lookup.catch(() => rulesCache.delete(key));
+        rulesCache.set(key, lookup);
+      }
+      return rulesCache.get(key);
+    },
+    // `rex open` opens the URL on the computer of the Rex app, also when the
+    // Rex server is on another machine. If it fails, gh opens it here.
+    async open(pr) {
+      const r = await openUrl(pr.url);
+      if (r.error) await send(["pr", "view", pr.url, "--web"]);
+    },
+  };
+}
+
+function githubDemo() {
+  const notSent = (pr) => Object.assign(new Error(`Demo data: #${pr.number} is made up, nothing was sent`), { notSent: true });
+  return {
+    search: async () => ({ prs: demoPrs(), hidden: 0 }),
+    merge: async (pr) => {
+      throw notSent(pr);
+    },
+    approve: async (pr) => {
+      throw notSent(pr);
+    },
+    branchRules: async () => ({ rules: [], rulesets: [] }),
+    open: async (pr) => {
+      throw notSent(pr);
+    },
+  };
+}
+
+// One GraphQL request for the three searches.
+async function searchWith(runGh, cfg, now) {
+  const merged = mergedQuery(cfg, now);
   const review = reviewQuery(cfg);
-  const r = await gh([
+  const r = await runGh([
     "api",
     "graphql",
     "-f",
@@ -509,7 +589,10 @@ async function fetchPrs(cfg) {
   return { prs: combinePrs(body.data, cfg), hidden: hiddenCount(body.data) };
 }
 
-// PRs grouped by section and repository, in the order that fetchPrs gave
+// The port that the list uses.
+const github = DEMO ? githubDemo() : githubCli();
+
+// PRs grouped by section and repository, in the order that the search gave
 // them: in each section, the repo with the most recently updated PR comes
 // first.
 function groupByRepo(prs) {
@@ -747,7 +830,7 @@ function bodyLines(lines, cols, w, selected) {
 async function printOnce(cfg) {
   let prs;
   try {
-    ({ prs } = await fetchPrs(cfg));
+    ({ prs } = await github.search(cfg));
     prs = freshPrs(prs, cfg);
   } catch (err) {
     process.stderr.write(`command-center: ${err.message}\n`);
@@ -1284,7 +1367,7 @@ async function refresh() {
   ui.loading = true;
   draw();
   try {
-    ({ prs: ui.prs, hidden: ui.hidden } = await fetchPrs(ui.cfg));
+    ({ prs: ui.prs, hidden: ui.hidden } = await github.search(ui.cfg));
     ui.error = "";
     ui.loaded = true;
     ui.fetchedAt = Date.now();
@@ -1458,16 +1541,8 @@ function draw() {
 function openSelected() {
   const pr = ordered()[ui.selected];
   if (!pr) return;
-  if (DEMO) return flash(`Demo data: #${pr.number} is made up`);
   flash(`Opening #${pr.number} in your browser…`);
-  // `rex open` opens the URL on the computer of the Rex app, also when the Rex
-  // server is on another machine. If it fails, gh opens it here.
-  run(REX, ["open", pr.url], { timeout: 15000 }).then((r) => {
-    if (!r.error) return;
-    gh(["pr", "view", pr.url, "--web"]).then((g) => {
-      if (g.error) flash(`Could not open #${pr.number}: ${ghError(g)}`);
-    });
-  });
+  github.open(pr).catch((err) => flash(err.notSent ? err.message : `Could not open #${pr.number}: ${err.message}`));
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,13 +1690,15 @@ function approveRefusal(pr) {
   return "";
 }
 
-// Run `gh` for an action on `pr`, and refresh when it worked. `words` are
+// Send an action on `pr` to GitHub, and refresh when it worked. `words` are
 // the forms of the verb: { doing: "Merging", done: "Merged", verb: "merge" }.
-async function act(pr, words, args) {
-  if (DEMO) return flash(`Demo data: #${pr.number} is made up, nothing was sent`);
+async function act(pr, words, send) {
   flash(`${words.doing} #${pr.number}…`);
-  const r = await gh(args);
-  if (r.error) return flash(`Could not ${words.verb} #${pr.number}: ${ghError(r)}`);
+  try {
+    await send();
+  } catch (err) {
+    return flash(err.notSent ? err.message : `Could not ${words.verb} #${pr.number}: ${err.message}`);
+  }
   flash(`${words.done} #${pr.number}`);
   refresh();
 }
@@ -1636,13 +1713,9 @@ function methodAnswers(pr, admin) {
     choices.map((c) => [
       c.key,
       () =>
-        act(pr, { doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" }, [
-          "pr",
-          "merge",
-          pr.url,
-          `--${c.method}`,
-          ...(admin ? ["--admin"] : []),
-        ]),
+        act(pr, { doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" }, () =>
+          github.merge(pr, c.method, { admin }),
+        ),
     ]),
   );
   return { answers, keys: choices.map((c) => `${c.key} ${c.label}`) };
@@ -1694,32 +1767,6 @@ function rulesPath(repo, base) {
   return `repos/${repo}/rules/branches/${base.split("/").map(encodeURIComponent).join("/")}?per_page=100`;
 }
 
-async function ghJson(path) {
-  const r = await gh(["api", path]);
-  if (r.error) throw new Error(ghError(r));
-  return JSON.parse(r.stdout);
-}
-
-// The rules and the blocking rulesets of each repository and base branch,
-// asked one time while the list runs: rulesets and bypass lists change
-// rarely. A lookup that fails is forgotten, so the next `M` asks again.
-const bypassCache = new Map();
-
-function bypassOf(pr) {
-  const key = `${pr.repo}\n${pr.base}`;
-  if (!bypassCache.has(key)) {
-    const lookup = (async () => {
-      const rules = await ghJson(rulesPath(pr.repo, pr.base));
-      const ids = [...new Set(rules.filter((r) => !HARMLESS_RULES.has(r.type)).map((r) => r.ruleset_id))];
-      const rulesets = await Promise.all(ids.map((id) => ghJson(`repos/${pr.repo}/rulesets/${id}`)));
-      return { rules, rulesets };
-    })();
-    lookup.catch(() => bypassCache.delete(key));
-    bypassCache.set(key, lookup);
-  }
-  return bypassCache.get(key);
-}
-
 // `M` merges the selected PR past the rules of its base branch, with
 // `gh pr merge --admin`. It first asks GitHub which rulesets block the merge
 // and whether you can bypass each, then asks for the method, in red. A PR
@@ -1731,16 +1778,12 @@ async function adminMergeSelected() {
   if (refusal) return flash(refusal);
   if (READY_STATES.includes(pr.mergeState)) return flash(`#${pr.number} is ready to merge: m merges it without admin`);
   let verdict;
-  if (DEMO) {
-    verdict = bypassVerdict({ canAdmin: pr.canAdmin, base: pr.base });
-  } else {
-    flash(`Checking whether you can bypass the rules of ${pr.base}…`);
-    try {
-      const { rules, rulesets } = await bypassOf(pr);
-      verdict = bypassVerdict({ canAdmin: pr.canAdmin, rules, rulesets, base: pr.base });
-    } catch (err) {
-      return flash(`Could not read the rules of ${pr.base} in ${pr.repo}: ${err.message}`);
-    }
+  flash(`Checking whether you can bypass the rules of ${pr.base}…`);
+  try {
+    const { rules, rulesets } = await github.branchRules(pr.repo, pr.base);
+    verdict = bypassVerdict({ canAdmin: pr.canAdmin, rules, rulesets, base: pr.base });
+  } catch (err) {
+    return flash(`Could not read the rules of ${pr.base} in ${pr.repo}: ${err.message}`);
   }
   if (!verdict.ok) return flash(`Cannot merge #${pr.number} as admin: ${verdict.reason}`);
   const past = verdict.past.length ? `${verdict.past.join(", ")} on ${pr.base}` : `the rules of ${pr.base}`;
@@ -1755,7 +1798,7 @@ function approveSelected() {
   const refusal = approveRefusal(pr);
   if (refusal) return flash(refusal);
   ask(`Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`, {
-    y: () => act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, ["pr", "review", pr.url, "--approve"]),
+    y: () => act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, () => github.approve(pr)),
   });
 }
 
@@ -2062,8 +2105,8 @@ if (require.main === module) {
     bypassVerdict,
     rulesPath,
     reviewQuery,
-    combinePrs,
-    hiddenCount,
+    githubCli,
+    githubDemo,
     buildLines,
     detailLine,
     mergeRefusal,

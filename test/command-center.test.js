@@ -1,4 +1,5 @@
-// Tests for the parts of command-center.js that do not need Rex or GitHub.
+// Tests for command-center.js. They need neither Rex nor GitHub: GitHub is
+// reached through the github port, and the tests give it a fake `gh`.
 // Run them with: node --test test/
 
 "use strict";
@@ -6,6 +7,143 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const cc = require("../command-center.js");
+// A real response of the search, recorded once, with made-up names.
+const recorded = require("./fixtures/search-response.json");
+
+// A fake `gh` for the GitHub CLI adapter. `reply(args)` gives what gh
+// prints; `calls` records each argv.
+function fakeGh(reply = () => ({})) {
+  const calls = [];
+  const run = async (args) => {
+    calls.push(args);
+    return { error: null, stdout: "", stderr: "", ...reply(args) };
+  };
+  return { run, calls };
+}
+
+const failed = (stderr) => ({ error: Object.assign(new Error("exit 1"), { code: 1 }), stderr });
+
+// A search through the CLI adapter, with `data` as GitHub's answer.
+function searchOf(data, cfg = {}) {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data }) }));
+  return cc.githubCli({ run: gh.run }).search(cc.makeConfig(cfg));
+}
+
+test("search reads a recorded GitHub response: sections, merged PRs and repo settings", async () => {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify(recorded) }));
+  const now = Date.parse("2026-12-14T18:50:00Z");
+  const { prs, hidden } = await cc.githubCli({ run: gh.run }).search(cc.makeConfig({}), now);
+  assert.deepEqual(
+    prs.map((p) => [p.number, p.section]),
+    [
+      [947, "review"],
+      [873, "review"],
+      // Open and merged PRs together, the most recently updated first.
+      [802, "mine"],
+      [946, "mine"],
+      [945, "mine"],
+      [652, "mine"],
+      [875, "mine"],
+      [801, "mine"],
+    ],
+  );
+  const merged = prs.find((p) => p.number === 652);
+  assert.equal(merged.state, "MERGED");
+  assert.equal(merged.mergedAt, Date.parse("2026-12-14T18:46:08Z"));
+  const open = prs.find((p) => p.number === 802);
+  assert.deepEqual(open.methods, ["squash", "merge"]);
+  assert.equal(open.mergeState, "BLOCKED");
+  assert.equal(open.byOther, false);
+  assert.equal(prs.find((p) => p.number === 873).byOther, true);
+  // 12 open, 118 merged and 2 review requests found, 3 + 3 + 2 returned.
+  assert.equal(hidden, 9 + 115);
+  // One gh call, with the three searches as variables.
+  assert.equal(gh.calls.length, 1);
+  const vars = Object.fromEntries(gh.calls[0].filter((a) => /^\w+=/.test(a)).map((a) => [a.split("=")[0], a.slice(a.indexOf("=") + 1)]));
+  assert.equal(vars.q, "is:pr is:open author:@me archived:false sort:updated-desc");
+  assert.equal(vars.merged, "is:pr author:@me archived:false is:merged merged:>=2026-12-14T18:45:00Z sort:updated-desc");
+  assert.equal(vars.withMerged, "true");
+  assert.match(vars.query, /mergeCommitAllowed/);
+});
+
+test("search fails with what gh or GitHub says", async () => {
+  const gh = fakeGh(() => failed("HTTP 401: Bad credentials\nmore"));
+  await assert.rejects(cc.githubCli({ run: gh.run }).search(cc.makeConfig({})), /HTTP 401: Bad credentials$/);
+  const graphql = fakeGh(() => ({ stdout: JSON.stringify({ errors: [{ message: "Field 'x' doesn't exist" }] }) }));
+  await assert.rejects(cc.githubCli({ run: graphql.run }).search(cc.makeConfig({})), /Field 'x' doesn't exist/);
+});
+
+test("merge and approve run gh as you, and fail with what gh says", async () => {
+  const pr = { number: 7, url: "https://github.com/acme/web/pull/7" };
+  const gh = fakeGh();
+  const github = cc.githubCli({ run: gh.run });
+  await github.merge(pr, "squash");
+  await github.merge(pr, "rebase", { admin: true });
+  await github.approve(pr);
+  assert.deepEqual(gh.calls, [
+    ["pr", "merge", pr.url, "--squash"],
+    ["pr", "merge", pr.url, "--rebase", "--admin"],
+    ["pr", "review", pr.url, "--approve"],
+  ]);
+  const refusing = fakeGh(() => failed("GraphQL: Pull request is not mergeable"));
+  await assert.rejects(cc.githubCli({ run: refusing.run }).merge(pr, "squash"), /Pull request is not mergeable/);
+});
+
+test("branchRules reads the rules of a branch and their rulesets, once per repo and branch", async () => {
+  const rules = [
+    { type: "deletion", ruleset_id: 1 },
+    { type: "pull_request", ruleset_id: 2 },
+    { type: "required_status_checks", ruleset_id: 2 },
+  ];
+  const gh = fakeGh(([, path]) => {
+    if (path.includes("/rules/branches/")) return { stdout: JSON.stringify(rules) };
+    const id = Number(path.split("/").pop());
+    return { stdout: JSON.stringify({ id, name: `rs${id}`, current_user_can_bypass: "never" }) };
+  });
+  const github = cc.githubCli({ run: gh.run });
+  const got = await github.branchRules("acme/web", "release/v1");
+  assert.deepEqual(got.rules, rules);
+  assert.deepEqual(got.rulesets.map((r) => r.name), ["rs1", "rs2"]);
+  assert.deepEqual(gh.calls.map((c) => c[1]), [
+    "repos/acme/web/rules/branches/release/v1?per_page=100",
+    "repos/acme/web/rulesets/1",
+    "repos/acme/web/rulesets/2",
+  ]);
+  await github.branchRules("acme/web", "release/v1");
+  assert.equal(gh.calls.length, 3);
+});
+
+test("branchRules forgets a lookup that failed", async () => {
+  let fail = true;
+  const gh = fakeGh(() => (fail ? failed("HTTP 502") : { stdout: "[]" }));
+  const github = cc.githubCli({ run: gh.run });
+  await assert.rejects(github.branchRules("acme/web", "main"), /HTTP 502/);
+  fail = false;
+  assert.deepEqual(await github.branchRules("acme/web", "main"), { rules: [], rulesets: [] });
+});
+
+test("open shows the PR through Rex, and through gh when Rex cannot", async () => {
+  const pr = { number: 7, url: "https://github.com/acme/web/pull/7" };
+  const opened = [];
+  const gh = fakeGh();
+  await cc.githubCli({ run: gh.run, openUrl: async (url) => (opened.push(url), {}) }).open(pr);
+  assert.deepEqual(opened, [pr.url]);
+  assert.equal(gh.calls.length, 0);
+  await cc.githubCli({ run: gh.run, openUrl: async () => ({ error: new Error("no client") }) }).open(pr);
+  assert.deepEqual(gh.calls, [["pr", "view", pr.url, "--web"]]);
+});
+
+test("the demo adapter lists made-up PRs and sends nothing", async () => {
+  const github = cc.githubDemo();
+  const { prs, hidden } = await github.search(cc.makeConfig({}));
+  assert.ok(prs.length > 5);
+  assert.ok(prs.every((p) => p.repo.startsWith("acme/")));
+  assert.equal(hidden, 0);
+  for (const send of [() => github.merge(prs[0], "squash"), () => github.approve(prs[0]), () => github.open(prs[0])]) {
+    await assert.rejects(send(), (err) => err.notSent === true && /Demo data: #\d+ is made up/.test(err.message));
+  }
+  assert.deepEqual(await github.branchRules("acme/api-server", "main"), { rules: [], rulesets: [] });
+});
 
 test("parseToml reads strings, numbers, bools and arrays on many lines", () => {
   const cfg = cc.parseToml(`
@@ -100,7 +238,7 @@ test("toPr reads when a PR merged", () => {
   assert.equal(cc.toPr({ number: 1, url: "u", state: "OPEN", mergedAt: null }).mergedAt, 0);
 });
 
-test("combinePrs shows each PR one time, newest first", () => {
+test("search shows each PR one time, newest first", async () => {
   const node = (number, updatedAt, state = "OPEN") => ({
     number,
     url: `https://github.com/acme/web/pull/${number}`,
@@ -113,12 +251,12 @@ test("combinePrs shows each PR one time, newest first", () => {
     open: { nodes: [node(3, "2026-12-10T10:00:00Z"), node(1, "2026-12-01T10:00:00Z"), null] },
     merged: { nodes: [node(2, "2026-12-10T11:00:00Z", "MERGED"), node(3, "2026-12-10T10:00:00Z")] },
   };
-  const numbers = (prs) => prs.map((p) => p.number);
-  assert.deepEqual(numbers(cc.combinePrs(data, cc.makeConfig({}))), [2, 3, 1]);
+  const numbers = ({ prs }) => prs.map((p) => p.number);
+  assert.deepEqual(numbers(await searchOf(data)), [2, 3, 1]);
   // A query with its own sort keeps the order: the open PRs, then the merged PRs.
-  assert.deepEqual(numbers(cc.combinePrs(data, cc.makeConfig({ query: "is:pr sort:created-asc" }))), [3, 1, 2]);
-  assert.deepEqual(numbers(cc.combinePrs({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } }, cc.makeConfig({}))), [5]);
-  assert.deepEqual(cc.combinePrs(undefined, cc.makeConfig({})), []);
+  assert.deepEqual(numbers(await searchOf(data, { query: "is:pr sort:created-asc" })), [3, 1, 2]);
+  assert.deepEqual(numbers(await searchOf({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } })), [5]);
+  assert.deepEqual(await searchOf({}), { prs: [], hidden: 0 });
 });
 
 test("ciState: one failure fails, a running check is pending", () => {
@@ -319,7 +457,7 @@ test("reviewQuery has the excluded repos and drafts of query, and is empty when 
   assert.equal(cc.reviewQuery(cc.makeConfig({ review_query: "" })), "");
 });
 
-test("combinePrs puts review requests first, once, and marks PRs by other people", () => {
+test("search puts review requests first, once, and marks PRs by other people", async () => {
   const node = (number, updatedAt, author) => ({
     number,
     url: `https://github.com/acme/web/pull/${number}`,
@@ -334,7 +472,7 @@ test("combinePrs puts review requests first, once, and marks PRs by other people
     open: { nodes: [node(1, "2026-12-10T12:00:00Z", "me"), node(2, "2026-12-10T09:00:00Z", "ann")] },
     review: { nodes: [node(3, "2026-12-01T10:00:00Z", "bob"), node(2, "2026-12-10T09:00:00Z", "ann"), node(4, "2026-12-09T10:00:00Z", null)] },
   };
-  const prs = cc.combinePrs(data, cc.makeConfig({}));
+  const { prs } = await searchOf(data);
   assert.deepEqual(
     prs.map((p) => [p.number, p.section, p.author, p.byOther]),
     [
@@ -345,14 +483,13 @@ test("combinePrs puts review requests first, once, and marks PRs by other people
     ],
   );
   // Without a viewer, no PR counts as someone else's.
-  assert.equal(cc.combinePrs({ open: data.open }, cc.makeConfig({}))[1].byOther, false);
+  assert.equal((await searchOf({ open: data.open })).prs[1].byOther, false);
 });
 
-test("hiddenCount adds up what each search left out", () => {
+test("search counts what each search left out", async () => {
   const nodes = (n) => Array.from({ length: n }, () => ({}));
-  assert.equal(cc.hiddenCount({ open: { issueCount: 73, nodes: nodes(50) }, review: { issueCount: 2, nodes: nodes(2) } }), 23);
-  assert.equal(cc.hiddenCount({ open: { issueCount: 3, nodes: nodes(3) }, merged: { issueCount: 60, nodes: nodes(50) } }), 10);
-  assert.equal(cc.hiddenCount(undefined), 0);
+  assert.equal((await searchOf({ open: { issueCount: 73, nodes: nodes(50) }, review: { issueCount: 2, nodes: nodes(2) } })).hidden, 23);
+  assert.equal((await searchOf({ open: { issueCount: 3, nodes: nodes(3) }, merged: { issueCount: 60, nodes: nodes(50) } })).hidden, 10);
 });
 
 test("toPr reads the details of a PR", () => {

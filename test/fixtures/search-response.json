@@ -1,0 +1,820 @@
+{
+  "data": {
+    "viewer": {
+      "login": "user-1"
+    },
+    "open": {
+      "issueCount": 12,
+      "nodes": [
+        {
+          "number": 802,
+          "title": "feat: made-up change title-1",
+          "url": "https://github.com/owner-1/repo-1/pull/802",
+          "state": "OPEN",
+          "isDraft": false,
+          "mergeable": "MERGEABLE",
+          "mergeStateStatus": "BLOCKED",
+          "reviewDecision": "REVIEW_REQUIRED",
+          "updatedAt": "2026-12-14T19:06:37Z",
+          "mergedAt": null,
+          "viewerCanMergeAsAdmin": false,
+          "additions": 2,
+          "deletions": 2,
+          "changedFiles": 1,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-1",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-1",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-1"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        },
+        {
+          "number": 946,
+          "title": "feat: made-up change title-2",
+          "url": "https://github.com/owner-1/repo-2/pull/946",
+          "state": "OPEN",
+          "isDraft": false,
+          "mergeable": "MERGEABLE",
+          "mergeStateStatus": "BLOCKED",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T19:03:05Z",
+          "mergedAt": null,
+          "viewerCanMergeAsAdmin": false,
+          "additions": 824,
+          "deletions": 976,
+          "changedFiles": 23,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "label-1"
+              }
+            ]
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-2",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-2",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-2"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        },
+        {
+          "number": 945,
+          "title": "feat: made-up change title-3",
+          "url": "https://github.com/owner-1/repo-2/pull/945",
+          "state": "OPEN",
+          "isDraft": false,
+          "mergeable": "MERGEABLE",
+          "mergeStateStatus": "CLEAN",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T18:51:49Z",
+          "mergedAt": null,
+          "viewerCanMergeAsAdmin": false,
+          "additions": 789,
+          "deletions": 4097,
+          "changedFiles": 81,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "label-1"
+              }
+            ]
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-2",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-3",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-2"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        }
+      ]
+    },
+    "merged": {
+      "issueCount": 118,
+      "nodes": [
+        {
+          "number": 652,
+          "title": "feat: made-up change title-4",
+          "url": "https://github.com/owner-1/repo-3/pull/652",
+          "state": "MERGED",
+          "isDraft": false,
+          "mergeable": "UNKNOWN",
+          "mergeStateStatus": "UNKNOWN",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T18:46:08Z",
+          "mergedAt": "2026-12-14T18:46:08Z",
+          "viewerCanMergeAsAdmin": false,
+          "additions": 10,
+          "deletions": 7,
+          "changedFiles": 2,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-3",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": true
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-4",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-3"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        },
+        {
+          "number": 875,
+          "title": "feat: made-up change title-5",
+          "url": "https://github.com/owner-1/repo-4/pull/875",
+          "state": "MERGED",
+          "isDraft": false,
+          "mergeable": "UNKNOWN",
+          "mergeStateStatus": "UNKNOWN",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T18:45:28Z",
+          "mergedAt": "2026-12-14T18:45:25Z",
+          "viewerCanMergeAsAdmin": false,
+          "additions": 428,
+          "deletions": 44,
+          "changedFiles": 19,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-4",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-5",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-4"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        },
+        {
+          "number": 801,
+          "title": "feat: made-up change title-6",
+          "url": "https://github.com/owner-1/repo-1/pull/801",
+          "state": "MERGED",
+          "isDraft": false,
+          "mergeable": "UNKNOWN",
+          "mergeStateStatus": "UNKNOWN",
+          "reviewDecision": "REVIEW_REQUIRED",
+          "updatedAt": "2026-12-14T18:45:04Z",
+          "mergedAt": "2026-12-14T18:45:02Z",
+          "viewerCanMergeAsAdmin": false,
+          "additions": 5,
+          "deletions": 2,
+          "changedFiles": 1,
+          "author": {
+            "login": "user-1"
+          },
+          "labels": {
+            "nodes": []
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-1",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-6",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-1"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        }
+      ]
+    },
+    "review": {
+      "issueCount": 2,
+      "nodes": [
+        {
+          "number": 947,
+          "title": "feat: made-up change title-7",
+          "url": "https://github.com/owner-1/repo-2/pull/947",
+          "state": "OPEN",
+          "isDraft": false,
+          "mergeable": "MERGEABLE",
+          "mergeStateStatus": "BLOCKED",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T19:05:32Z",
+          "mergedAt": null,
+          "viewerCanMergeAsAdmin": false,
+          "additions": 1,
+          "deletions": 1,
+          "changedFiles": 1,
+          "author": {
+            "login": "dependabot"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "label-2"
+              },
+              {
+                "name": "label-3"
+              }
+            ]
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-2",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-7",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-2"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "IN_PROGRESS",
+                          "conclusion": null
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SKIPPED"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        },
+        {
+          "number": 873,
+          "title": "feat: made-up change title-8",
+          "url": "https://github.com/owner-1/repo-4/pull/873",
+          "state": "OPEN",
+          "isDraft": false,
+          "mergeable": "MERGEABLE",
+          "mergeStateStatus": "BLOCKED",
+          "reviewDecision": null,
+          "updatedAt": "2026-12-14T16:44:35Z",
+          "mergedAt": null,
+          "viewerCanMergeAsAdmin": false,
+          "additions": 1,
+          "deletions": 1,
+          "changedFiles": 1,
+          "author": {
+            "login": "dependabot"
+          },
+          "labels": {
+            "nodes": [
+              {
+                "name": "label-2"
+              },
+              {
+                "name": "label-4"
+              }
+            ]
+          },
+          "repository": {
+            "nameWithOwner": "owner-1/repo-4",
+            "squashMergeAllowed": true,
+            "mergeCommitAllowed": true,
+            "rebaseMergeAllowed": false
+          },
+          "baseRefName": "main",
+          "headRefName": "branch-8",
+          "headRepository": {
+            "nameWithOwner": "owner-1/repo-4"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "contexts": {
+                      "nodes": [
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "FAILURE"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "SUCCESS"
+                        },
+                        {
+                          "status": "COMPLETED",
+                          "conclusion": "FAILURE"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "totalCount": 0,
+            "nodes": []
+          }
+        }
+      ]
+    }
+  }
+}
