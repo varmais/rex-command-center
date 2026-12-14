@@ -5,7 +5,8 @@
 // the last five minutes, each marked the way rex-github-tabs marks a tab: 📝 approved, ✅ ❌ 🟡 for its checks, 🔀 for merge conflicts,
 // 💬 for review threads that nobody resolved, 🟣 when merged. Also ✋ when a
 // reviewer requested changes. The PRs that wait for your review come first,
-// in a section of their own.
+// in a section of their own. `i` shows the open issues of the repositories
+// of the tab you are in instead.
 //
 // This is the Rex version of herdr-command-center. herdr has Spaces. Rex has
 // tabs, so the list goes to the tab that works on a PR, and it follows you
@@ -15,8 +16,8 @@
 //   node command-center.js --open    open the list, or focus it if it is open
 //   node command-center.js --once    print the list one time and exit
 //
-// With COMMAND_CENTER_DEMO=1 it lists made-up PRs, for screenshots that must
-// not show private repositories.
+// With COMMAND_CENTER_DEMO=1 it lists made-up PRs and issues, for screenshots
+// that must not show private repositories.
 //
 // Requires: Rex 1.0 or later, node 18 or later, and the GitHub CLI (`gh`),
 // logged in. No npm dependencies, no build step.
@@ -101,8 +102,9 @@ function useSettings(s) {
 // ---------------------------------------------------------------------------
 // Store
 //
-// What the list remembers between runs: the scope and the width. Each value
-// is a JSON file of its own in the state folder, as { name: value }.
+// What the list remembers between runs: the scope, the view and the width.
+// Each value is a JSON file of its own in the state folder, as
+// { name: value }.
 // ---------------------------------------------------------------------------
 
 function storeIn(dir) {
@@ -497,6 +499,107 @@ function hiddenCount(data) {
   return hidden;
 }
 
+// ---------------------------------------------------------------------------
+// Issues
+//
+// One GraphQL request asks each repository of the tab for its open issues:
+// whether it has issues turned on, how many it has, its labels, and its
+// newest 100 open issues. A repository is one alias (r0, r1, …) of the
+// request, so a tab with a fork and its upstream is still one `gh` call.
+// ---------------------------------------------------------------------------
+
+const ISSUES_FIELDS = `nameWithOwner hasIssuesEnabled
+  labels(first: 100) { nodes { name color } }
+  issues(first: 100, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+    totalCount
+    nodes {
+      number title url createdAt
+      author { login }
+      assignees(first: 10) { nodes { login } }
+      comments { totalCount }
+      labels(first: 20) { nodes { name color } }
+    }
+  }`;
+
+// The request for `repos` ("owner/name" each), with one alias per repo.
+function issuesQuery(repos) {
+  const vars = repos.map((_, i) => `$o${i}: String!, $n${i}: String!`).join(", ");
+  const aliases = repos.map((_, i) => `  r${i}: repository(owner: $o${i}, name: $n${i}) { ...repo }`).join("\n");
+  return `query(${vars}) {\n${aliases}\n}\nfragment repo on Repository {\n  ${ISSUES_FIELDS}\n}`;
+}
+
+// A label as the list keeps it: its name, and its colour as six hex digits,
+// or "" when GitHub gives none that the terminal can show.
+function toLabel(node) {
+  const color = String(node?.color || "");
+  return { name: oneLine(node?.name), color: /^[0-9a-f]{6}$/i.test(color) ? color : "" };
+}
+
+// The labels of a `labels { nodes { name color } }` connection.
+function labelsOf(connection) {
+  return (connection?.nodes || []).map(toLabel).filter((l) => l.name);
+}
+
+function toIssue(node, repo) {
+  return {
+    number: node.number,
+    title: oneLine(node.title),
+    url: node.url,
+    repo,
+    createdAt: Date.parse(node.createdAt) || 0,
+    // GitHub gives no author for a deleted account, and calls it ghost.
+    author: oneLine(node.author?.login) || "ghost",
+    assignees: (node.assignees?.nodes || []).map((a) => oneLine(a?.login)).filter(Boolean),
+    comments: Number(node.comments?.totalCount) || 0,
+    labels: labelsOf(node.labels),
+  };
+}
+
+// The repositories of the answer that have issues turned on, in the order of
+// `repos`: { repo, total, labels, issues }, the issues in GitHub's order
+// (newest created first). `total` counts every open issue, also those beyond
+// the 100 that came back.
+function issueGroups(data, repos) {
+  const groups = [];
+  repos.forEach((asked, i) => {
+    const node = data?.[`r${i}`];
+    if (!node?.hasIssuesEnabled) return;
+    const repo = oneLine(node.nameWithOwner) || asked;
+    const issues = (node.issues?.nodes || []).filter((n) => n?.number).map((n) => toIssue(n, repo));
+    groups.push({
+      repo,
+      total: Math.max(issues.length, Number(node.issues?.totalCount) || 0),
+      labels: labelsOf(node.labels),
+      issues,
+    });
+  });
+  return groups;
+}
+
+// One GraphQL request for the issues of `repos`. A repository that GitHub
+// cannot find (a remote that is not on GitHub, a repo you cannot see) is
+// left out, as one with issues off is; the request fails only when it finds
+// none of them.
+async function issuesWith(runGh, repos) {
+  const asked = repos.filter((r) => REPO_NAME.test(r));
+  if (!asked.length) return [];
+  const vars = asked.flatMap((r, i) => {
+    const [owner, name] = r.split("/");
+    return ["-f", `o${i}=${owner}`, "-f", `n${i}=${name}`];
+  });
+  const r = await runGh(["api", "graphql", "-f", `query=${issuesQuery(asked)}`, ...vars]);
+  let body;
+  try {
+    body = JSON.parse(r.stdout);
+  } catch {
+    throw new Error(ghError(r));
+  }
+  const found = asked.some((_, i) => body?.data?.[`r${i}`]);
+  if (!found && body?.errors?.length) throw new Error(oneLine(body.errors[0].message));
+  if (!found && r.error) throw new Error(ghError(r));
+  return issueGroups(body?.data, asked);
+}
+
 // Made-up PRs in made-up repositories, with every mark, a draft, and ages
 // from minutes to weeks. Newest first, as the search returns them.
 function demoPrs() {
@@ -554,6 +657,41 @@ function demoPrs() {
   ];
 }
 
+// Made-up open issues of `repo`, newest created first, with labels,
+// assignees and comments, and more of them than came back.
+function demoIssues(repo) {
+  const LABELS = {
+    bug: "d73a4a",
+    ui: "1d76db",
+    docs: "0075ca",
+    perf: "fbca04",
+    "good first issue": "7057ff",
+    question: "d876e3",
+  };
+  const issue = (number, title, minutes, author, { labels = [], assignees = [], comments = 0 } = {}) => ({
+    number,
+    title,
+    url: `https://github.com/${repo}/issues/${number}`,
+    repo,
+    createdAt: Date.now() - minutes * 60000,
+    author,
+    assignees,
+    comments,
+    labels: labels.map((name) => ({ name, color: LABELS[name] })),
+  });
+  const issues = [
+    issue(512, "Login fails on Safari when cookies are blocked", 35, "maija", { labels: ["bug", "ui"], assignees: ["you"], comments: 4 }),
+    issue(509, "Document the rate limits of the export API", 300, "olli", { labels: ["docs"], comments: 1 }),
+    issue(507, "Search is slow for accounts with many projects", 1500, "you", { labels: ["perf"], assignees: ["olli", "maija"], comments: 7 }),
+    issue(503, "Typo in the password reset email", 4000, "aino", { labels: ["good first issue"] }),
+    issue(498, "Export to CSV keeps the time zone of the server", 9000, "maija", { labels: ["bug"], assignees: ["you"], comments: 2 }),
+    issue(494, "Should archived projects count towards the quota?", 15000, "olli", { labels: ["question"], comments: 12 }),
+    issue(488, "Dark mode: the chart legend is unreadable", 30000, "aino", { labels: ["ui", "bug"] }),
+    issue(471, "Retry webhooks with a backoff", 90000, "you", { assignees: ["olli"], comments: 3 }),
+  ];
+  return { repo, total: issues.length + 8, labels: Object.entries(LABELS).map(([name, color]) => ({ name, color })), issues };
+}
+
 // The repository of the tab you are in, in demo mode, where no tab is real.
 const DEMO_TAB_REPOS = ["acme/api-server"];
 
@@ -573,12 +711,16 @@ const DEMO_TAB_REPOS = ["acme/api-server"];
 //                              merge (see HARMLESS_RULES), asked once per
 //                              repo and branch
 //   open(pr)                 shows the PR in a browser
+//   issues(repos)            → [{ repo, total, labels, issues }]: the open
+//                              issues of each of `repos` that has issues
+//                              turned on, newest created first
+//   openIssue(issue)         shows the issue in a browser
 //
 // Each method rejects with an Error whose message says why, in one line.
 // Two adapters: githubCli runs `gh` as you, and githubDemo lists made-up PRs
-// and rejects every action with `notSent`. The tests give githubCli a fake
-// `gh` and a recorded response, so the query and its parser are tested
-// together.
+// and issues, and rejects every action with `notSent`. The tests give
+// githubCli a fake `gh` and a recorded response, so the query and its parser
+// are tested together.
 // ---------------------------------------------------------------------------
 
 // `run(args)` runs gh and resolves { error, stdout, stderr }. `openUrl(url)`
@@ -593,6 +735,7 @@ function githubCli({ run: runGh = gh, openUrl = (url) => run(settings.rex, ["ope
   const rulesCache = new Map();
   return {
     search: (cfg, now = Date.now()) => searchWith(runGh, cfg, now),
+    issues: (repos) => issuesWith(runGh, repos),
     async merge(pr, method, { admin = false } = {}) {
       await send(["pr", "merge", pr.url, `--${method}`, ...(admin ? ["--admin"] : [])]);
     },
@@ -620,6 +763,10 @@ function githubCli({ run: runGh = gh, openUrl = (url) => run(settings.rex, ["ope
       const r = await openUrl(pr.url);
       if (r.error) await send(["pr", "view", pr.url, "--web"]);
     },
+    async openIssue(issue) {
+      const r = await openUrl(issue.url);
+      if (r.error) await send(["issue", "view", issue.url, "--web"]);
+    },
   };
 }
 
@@ -627,6 +774,7 @@ function githubDemo() {
   const notSent = (pr) => Object.assign(new Error(`Demo data: #${pr.number} is made up, nothing was sent`), { notSent: true });
   return {
     search: async () => ({ prs: demoPrs(), hidden: 0 }),
+    issues: async (repos) => repos.map(demoIssues),
     merge: async (pr) => {
       throw notSent(pr);
     },
@@ -636,6 +784,9 @@ function githubDemo() {
     branchRules: async () => ({ rules: [], rulesets: [] }),
     open: async (pr) => {
       throw notSent(pr);
+    },
+    openIssue: async (issue) => {
+      throw notSent(issue);
     },
   };
 }
@@ -858,16 +1009,24 @@ function listView(prs, { cfg, scope = "all", tabRepos = null, now = Date.now(), 
   const shown = inScope(freshPrs(prs, cfg, now), scope, tabRepos);
   const groups = groupByRepo(shown);
   const ordered = groups.flatMap((g) => g.prs);
-  const at = ordered.findIndex((pr) => pr.url === selectedUrl);
-  const index = at >= 0 ? at : Math.max(0, Math.min(ordered.length - 1, selected));
   return {
     groups,
     lines: buildLines(groups),
     ordered,
-    selected: ordered.length ? index : selected,
-    selectedUrl: ordered.length ? ordered[index].url : selectedUrl,
+    ...placeSelection(ordered, selectedUrl, selected),
     nextExpiryAt: nextExpiry(shown, cfg, now),
   };
+}
+
+// The selection in `items`: { selected, selectedUrl }. It stays on the item
+// with `selectedUrl`. When that item is gone, it stays on its place,
+// `selected`, which the next item takes. With no items, it keeps its URL, to
+// go back to the item when it comes back.
+function placeSelection(items, selectedUrl, selected) {
+  if (!items.length) return { selected, selectedUrl };
+  const at = items.findIndex((item) => item.url === selectedUrl);
+  const index = at >= 0 ? at : Math.max(0, Math.min(items.length - 1, selected));
+  return { selected: index, selectedUrl: items[index].url };
 }
 
 // The same for all rows, so that the columns line up: the mark columns that
@@ -970,6 +1129,69 @@ function bodyLines(lines, cols, w, selected) {
     if (line.kind === "section") return sectionLine(line, w);
     if (line.kind === "repo") return repoLine(line, w);
     return prLine(line.pr, cols, w, line.index === selected);
+  });
+}
+
+// The issues list: a repository heading above the issues of each repository
+// of the tab, in the order of the tab's repositories, newest created first.
+// A repository with no open issues has no heading.
+//
+//   groups                 the port's [{ repo, total, labels, issues }]
+//   selectedUrl, selected  the selected issue, and its place in the list
+//
+// Returns { items, lines, selected, selectedUrl }, with the selection placed
+// as placeSelection() does.
+function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
+  const lines = [];
+  const items = [];
+  for (const g of groups) {
+    if (!g.issues.length) continue;
+    if (lines.length) lines.push({ kind: "gap" });
+    const issues = [...g.issues].sort((a, b) => b.createdAt - a.createdAt);
+    lines.push({ kind: "repo", repo: g.repo, count: issues.length });
+    for (const issue of issues) {
+      lines.push({ kind: "issue", issue, index: items.length });
+      items.push(issue);
+    }
+  }
+  return { items, lines, ...placeSelection(items, selectedUrl, selected) };
+}
+
+// The same for all issue rows, so that the columns line up: the width of the
+// widest #number, and whether the age shows.
+function issueColumns(issues, w) {
+  return {
+    numWidth: Math.max(0, ...issues.map((i) => width(`#${i.number}`))),
+    age: w >= MIN_WIDTH_FOR_AGE,
+  };
+}
+
+// The fewest cells that the labels of a row show in. With less room left
+// beside the title, the row shows none: the title matters more, and the
+// detail line shows every label of the selected issue.
+const LABELS_MIN = 6;
+
+//   #512 Login fails on Safari                  bug, ui   3d
+// The age is the time since the issue was opened.
+function issueLine(issue, cols, w, selected) {
+  const lead = "  ";
+  const num = pad(`#${issue.number}`, cols.numWidth);
+  const when = cols.age ? ` ${age(issue.createdAt).padStart(AGE_WIDTH)}` : "";
+  const room = w - width(lead) - width(num) - 1 - width(when);
+  const names = issue.labels.map((l) => l.name).join(", ");
+  const labelRoom = room - 2 - width(issue.title);
+  const labels = names && labelRoom >= LABELS_MIN ? `  ${fit(names, labelRoom)}` : "";
+  const title = fit(issue.title, room - width(labels));
+  const gap = " ".repeat(Math.max(0, room - width(labels) - width(title)));
+  const row = `${lead}${num} ${title}${gap}${dim(`${labels}${when}`)}`;
+  return selected ? inverse(row) : row;
+}
+
+function issueRows(lines, cols, w, selected) {
+  return lines.map((line) => {
+    if (line.kind === "gap") return "";
+    if (line.kind === "repo") return repoLine(line, w);
+    return issueLine(line.issue, cols, w, line.index === selected);
   });
 }
 
@@ -1924,6 +2146,7 @@ function noteWidth() {
 // following you between tabs. A view is an object with these parts, each
 // given the pane state `s`:
 //
+//   name                 its key in the store (view.json) and in s.loads
 //   header(s)            { title, count, note } for the top line
 //   rows(lines, s, w)    the visible lines of the list, styled, `w` wide
 //   empty(s, w)          the lines in place of the list when it has none
@@ -1935,9 +2158,11 @@ function noteWidth() {
 //   open(item)           ⏎, o and a double-click
 //   click(item)          a click on an item, after it is selected
 //   start(s)             when the pane starts, before the first load
+//   show(s)              it became the view on screen: when the pane starts
+//                        and on `i`. It loads what it shows (refresh(s))
 //   load(s)              fetch the view's data into `s`; rejects on failure
-//   ready(s)             after the first load that worked
-//   tab(s, windowId)     you went to another tab
+//   ready(s)             after its first load that worked
+//   tab(s, windowId)     you went to another tab, while it is on screen
 //   layout(s, now)       { items, lines, selected, selectedUrl,
 //                        nextExpiryAt }: the items in the order of the
 //                        list, the lines that show them (a line with an
@@ -1945,24 +2170,34 @@ function noteWidth() {
 //                        when an item leaves the list (0 for never)
 //
 // Items have a `url`, which keeps the selection on its item.
+//
+// Each view loads on its own: s.loads[name] says whether its data loaded,
+// is loading or failed, and when it last loaded (see loadOf). The timer
+// refreshes only the view on screen; `i` loads the view it shows.
 // ---------------------------------------------------------------------------
 
 const ui = {
   cfg: DEFAULTS,
   // The current view: what the pane shows and how its keys answer.
   view: null,
+  // The load status of each view, by its name: see loadOf().
+  loads: {},
+  // The selection and scrolling of the view that is not on screen, by its
+  // name, so that `i` twice comes back to the same place.
+  places: {},
   // The PR view's data: the PRs of the searches, and how many they found
   // beyond the 50 of each search.
   prs: [],
   hidden: 0,
+  // The issues view's data: the port's groups of issues, and the
+  // repositories they are of (the tab's when they were asked for).
+  issueGroups: [],
+  issueRepos: null,
   // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
   // Counts the keys and clicks, so a question that waited for GitHub knows
   // whether you did something else meanwhile.
   input: 0,
-  // A refresh was asked for while one ran: run another when it ends, so
-  // the list shows what a merge changed.
-  refreshAgain: false,
   // The PR view's scope: "all", or "repo": only the PRs of the repositories
   // of the tab you are in.
   scope: "all",
@@ -1979,10 +2214,6 @@ const ui = {
   selected: 0,
   selectedUrl: "",
   scroll: 0,
-  loaded: false,
-  loading: false,
-  error: "",
-  fetchedAt: 0,
   flash: "",
   flashTimer: null,
   refreshTimer: null,
@@ -2001,13 +2232,15 @@ let rexReady = Promise.resolve();
 // ---------------------------------------------------------------------------
 
 const prView = {
+  name: "prs",
   header(s) {
     // Each search returns its first 50 PRs. Say so when it found more, so a
     // short list is not read as all of your work.
-    const more = s.loaded && s.hidden ? ` +${s.hidden} more` : "";
+    const { loaded } = loadOf(s, prView);
+    const more = loaded && s.hidden ? ` +${s.hidden} more` : "";
     return {
       title: "Pull requests",
-      count: s.loaded ? ` ${s.items.length}${more}` : "",
+      count: loaded ? ` ${s.items.length}${more}` : "",
       note: scopeLabel(s.scope, s.tabRepos),
     };
   },
@@ -2017,11 +2250,9 @@ const prView = {
     M: () => startAction("admin"),
     a: () => startAction("approve"),
     f: () => toggleScope(),
+    i: (s) => switchView(s),
   },
-  open(pr) {
-    flash(`Opening #${pr.number} in your browser…`);
-    github.open(pr).catch((err) => flash(err.notSent ? err.message : `Could not open #${pr.number}: ${err.message}`));
-  },
+  open: (pr) => openInBrowser(pr, github.open),
   click: (pr) => goToTab(pr),
   // The scope you chose last time. In "repo" scope, look up the
   // repositories of the tab once Rex can tell.
@@ -2029,6 +2260,7 @@ const prView = {
     s.scope = store.recall("scope", "all") === "repo" ? "repo" : "all";
     if (s.scope === "repo") rexReady.then(() => syncTabRepos());
   },
+  show: (s) => refresh(s),
   async load(s) {
     ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
   },
@@ -2046,11 +2278,12 @@ const prView = {
     const v = listView(s.prs, { cfg: s.cfg, scope: s.scope, tabRepos: s.tabRepos, now, selectedUrl: s.selectedUrl, selected: s.selected });
     return { items: v.ordered, lines: v.lines, selected: v.selected, selectedUrl: v.selectedUrl, nextExpiryAt: v.nextExpiryAt };
   },
-  hint: (s) => `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${s.scope === "repo" ? "all" : "this repo"}  r refresh  q quit`,
+  hint: (s) => `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${s.scope === "repo" ? "all" : "this repo"}  i issues  r refresh  q quit`,
   rows: (lines, s, w) => bodyLines(lines, columns(s.items, w), w, s.selected),
   empty(s, w) {
-    if (!s.loaded && !s.error) return [`  ${dim("Loading pull requests…")}`];
-    if (!s.loaded) return [`  ${red(fit(s.error, w - 2))}`, `  ${dim("r to retry")}`];
+    const { loaded, error } = loadOf(s, prView);
+    if (!loaded && !error) return [`  ${dim("Loading pull requests…")}`];
+    if (!loaded) return [`  ${red(fit(error, w - 2))}`, `  ${dim("r to retry")}`];
     if (s.prs.length) return [`  No pull requests in ${fit(scopeLabel(s.scope, s.tabRepos), w - 21)}`, `  ${dim("f shows all")}`];
     return [`  No pull requests match`, `  ${dim(fit(s.cfg.query, w - 2))}`];
   },
@@ -2064,7 +2297,123 @@ const prView = {
   }),
 };
 
+// ---------------------------------------------------------------------------
+// The issues view
+//
+// The open issues of the repositories of the tab you are in, read-only. It
+// keeps the tab's repositories current itself: it looks them up when it
+// shows and on each tab switch, then loads their issues. Its issues are
+// those of s.issueRepos; while those are not the tab's repositories, it
+// shows that it loads.
+// ---------------------------------------------------------------------------
+
+const issueView = {
+  name: "issues",
+  header(s) {
+    const shown = issuesShown(s);
+    // Each repository gives its newest 100 open issues. Say how many more
+    // it has, so a full list is not read as all of them.
+    const more = shown ? s.issueGroups.reduce((n, g) => n + Math.max(0, g.total - g.issues.length), 0) : 0;
+    return {
+      title: "Issues",
+      count: shown ? ` ${s.items.length}${more ? ` +${more} more` : ""}` : "",
+      note: reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []),
+    };
+  },
+  detail: () => "",
+  keys: {
+    i: (s) => switchView(s),
+  },
+  open: (issue) => openInBrowser(issue, github.openIssue),
+  // A click only selects: an issue has no tab.
+  click() {},
+  start() {},
+  show: (s) => rexReady.then(() => issuesOfTab(s)),
+  async load(s) {
+    const repos = s.tabRepos;
+    s.issueGroups = repos?.length ? await github.issues(repos) : [];
+    s.issueRepos = repos;
+  },
+  ready() {},
+  tab: (s, windowId) => issuesOfTab(s, windowId),
+  layout(s) {
+    const groups = issuesShown(s) ? s.issueGroups : [];
+    return { ...issueLayout(groups, { selectedUrl: s.selectedUrl, selected: s.selected }), nextExpiryAt: 0 };
+  },
+  hint: () => "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit",
+  rows: (lines, s, w) => issueRows(lines, issueColumns(s.items, w), w, s.selected),
+  empty(s, w) {
+    if (!s.tabRepos) return [`  ${dim("Finding the repo of this tab…")}`];
+    if (!s.tabRepos.length) return [`  No repo in this tab · ${dim("i back to PRs")}`];
+    const { loading, error } = loadOf(s, issueView);
+    if (!issuesShown(s)) {
+      if (loading || !error) return [`  ${dim("Loading issues…")}`];
+      return [`  ${red(fit(error, w - 2))}`, `  ${dim("r to retry")}`];
+    }
+    if (!s.issueGroups.length) {
+      return [`  No issues on GitHub for ${fit(reposLabel(s.tabRepos), w - 26)}`, `  ${dim(fit("issues are turned off, or the repo is not on GitHub", w - 2))}`];
+    }
+    return [`  No open issues in ${fit(reposLabel(s.issueGroups.map((g) => g.repo)), w - 20)}`];
+  },
+  help: (s) => ({
+    keys: ISSUE_HELP_KEYS,
+    mouse: ISSUE_HELP_MOUSE,
+    tables: [["Now", issueHelpNow(s)]],
+  }),
+};
+
+// The views, in the order that `i` goes through them.
+const VIEWS = [prView, issueView];
+
 ui.view = prView;
+
+// Whether the issues view has the issues of the tab's repositories.
+function issuesShown(s) {
+  return loadOf(s, issueView).loaded && JSON.stringify(s.issueRepos) === JSON.stringify(s.tabRepos);
+}
+
+// The repositories, as the header says them: the first, and how many more.
+function reposLabel(repos) {
+  if (!repos.length) return "";
+  return repos.length > 1 ? `${repos[0]} +${repos.length - 1}` : repos[0];
+}
+
+// Look up the repositories of a tab, then load their issues if the issues
+// view is still on screen.
+async function issuesOfTab(s, windowId) {
+  await syncTabRepos(windowId, s);
+  if (s.view === issueView) return refresh(s);
+}
+
+// The load status of `view` in pane state `s`: whether its data loaded,
+// is loading, or failed with `error`, and when it last loaded. `again` asks
+// for another load when the one that runs ends.
+function loadOf(s, view = s.view) {
+  s.loads ??= {};
+  s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false };
+  return s.loads[view.name];
+}
+
+// `i`: show the next view, where you left it, and load it. The pane opens
+// in the view you showed last.
+function switchView(s = ui) {
+  const next = VIEWS[(VIEWS.indexOf(s.view) + 1) % VIEWS.length];
+  s.places ??= {};
+  s.places[s.view.name] = { selected: s.selected, selectedUrl: s.selectedUrl, scroll: s.scroll };
+  ({ selected: s.selected = 0, selectedUrl: s.selectedUrl = "", scroll: s.scroll = 0 } = s.places[next.name] || {});
+  s.view = next;
+  store.remember("view", next.name);
+  relayout(s);
+  flash(next === issueView ? "Showing issues" : "Showing pull requests", s);
+  return next.show(s);
+}
+
+// ⏎, o and a double-click: show `item` in the browser with `send`, one of
+// the port's open methods.
+function openInBrowser(item, send) {
+  flash(`Opening #${item.number} in your browser…`);
+  send(item).catch((err) => flash(err.notSent ? err.message : `Could not open #${item.number}: ${err.message}`));
+}
 
 function select(index, s = ui) {
   const { items } = s;
@@ -2104,32 +2453,39 @@ function relayout(s = ui) {
   }
 }
 
-async function refresh() {
-  if (ui.loading) {
-    ui.refreshAgain = true;
+// Load `view` (the view on screen), and set the timer that loads the view on
+// screen next. A refresh asked for while one of the same view runs runs when
+// it ends, so the list shows what a merge changed. A load that ends after
+// you went to the other view sets no timer: that view's own load does.
+async function refresh(s = ui, view = s.view) {
+  const load = loadOf(s, view);
+  if (load.loading) {
+    load.again = true;
     return;
   }
-  ui.refreshAgain = false;
-  clearTimeout(ui.refreshTimer);
-  const first = !ui.loaded;
-  ui.cfg = loadConfig();
-  ui.loading = true;
+  load.again = false;
+  if (view === s.view) clearTimeout(s.refreshTimer);
+  const first = !load.loaded;
+  s.cfg = loadConfig();
+  load.loading = true;
   draw();
   try {
-    await ui.view.load(ui);
-    ui.error = "";
-    ui.loaded = true;
-    ui.fetchedAt = Date.now();
+    await view.load(s);
+    load.error = "";
+    load.loaded = true;
+    load.fetchedAt = Date.now();
   } catch (err) {
     // Keep the last list: a short network problem must not empty the list.
-    ui.error = err.message;
+    load.error = err.message;
   }
-  ui.loading = false;
-  relayout();
+  load.loading = false;
+  relayout(s);
   draw();
-  if (first && ui.loaded) ui.view.ready(ui);
-  if (ui.refreshAgain) return refresh();
-  ui.refreshTimer = setTimeout(refresh, ui.cfg.refresh_seconds * 1000);
+  if (first && load.loaded) view.ready(s);
+  if (load.again) return refresh(s, view);
+  if (view !== s.view) return;
+  clearTimeout(s.refreshTimer);
+  s.refreshTimer = setTimeout(() => refresh(s), s.cfg.refresh_seconds * 1000);
 }
 
 // The top line: the view's title, count and note on the left, and on the
@@ -2137,21 +2493,22 @@ async function refresh() {
 function header(w, s = ui) {
   const { title, count, note } = s.view.header(s);
   const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
+  const load = loadOf(s);
   let status = "";
   let paint = dim;
-  if (s.loading) {
+  if (load.loading) {
     status = "refreshing…";
     paint = yellow;
-  } else if (s.error) {
-    status = `⚠ ${s.error}`;
+  } else if (load.error) {
+    status = `⚠ ${load.error}`;
     paint = red;
   } else if (rex.off) {
     // The list works without the bridge, but does not follow you or find
     // the tab of a PR. Say so, and why.
     status = `⚠ Rex features off: ${rex.off}`;
     paint = yellow;
-  } else if (s.fetchedAt) {
-    status = `updated ${clock(s.fetchedAt)}`;
+  } else if (load.fetchedAt) {
+    status = `updated ${clock(load.fetchedAt)}`;
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
@@ -2218,12 +2575,34 @@ const PR_HELP_KEYS = [
   ["M", "Merge as admin, past the branch rules, when GitHub lets you"],
   ["a", "Approve the selected PR (asks y). Only PRs by other people"],
   ["f", "Show only the PRs of the repo of this tab, or all PRs"],
+  ["i", "Show the open issues of the repo of this tab"],
 ];
 
 const PR_HELP_MOUSE = [
   ["Click", "Select a PR, and go to the tab that works on it"],
   ["Double-click", "Open the PR in your browser"],
 ];
+
+const ISSUE_HELP_KEYS = [
+  ["⏎  o", "Open the selected issue in your browser"],
+  ["i", "Show your pull requests"],
+];
+
+const ISSUE_HELP_MOUSE = [
+  ["Click", "Select an issue"],
+  ["Double-click", "Open the issue in your browser"],
+];
+
+// What the issues view does now.
+function issueHelpNow(s) {
+  const repos = s.tabRepos?.length ? reposLabel(s.tabRepos) : "";
+  return [
+    ["Shows", repos ? `the open issues of ${repos} (i for PRs)` : "no repo in this tab (i for PRs)"],
+    ["Loads", "the newest 100 open issues of each repo, newest first"],
+    ["Refresh", `every ${s.cfg.refresh_seconds} seconds`],
+    ["Config", settings.configPath.replace(settings.home, "~")],
+  ];
+}
 
 function helpMarks(s) {
   return [
@@ -2370,12 +2749,12 @@ async function reposOfTab(windowId) {
 // latest lookup acts, so a fast walk through the tabs ends on the last one.
 let repoSync = 0;
 
-async function syncTabRepos(windowId) {
+async function syncTabRepos(windowId, s = ui) {
   const sync = ++repoSync;
   const repos = await reposOfTab(windowId);
   if (sync !== repoSync) return;
-  ui.tabRepos = repos;
-  relayout();
+  s.tabRepos = repos;
+  relayout(s);
   draw();
 }
 
@@ -2741,7 +3120,7 @@ function onKey(key, quit, s = ui) {
     case "o":
       return openSelected(s);
     case "r":
-      return refresh();
+      return refresh(s);
     case "h":
     case "?":
       s.help = true;
@@ -2787,8 +3166,9 @@ function runPane() {
   // knows which tab it is in once the bridge runs.
   rexReady = rex.start();
   process.on("exit", () => rex.stop());
-  ui.view.start(ui);
-  refresh();
+  for (const view of VIEWS) view.start(ui);
+  ui.view = VIEWS.find((v) => v.name === store.recall("view", prView.name)) || prView;
+  ui.view.show(ui);
   noteWidth();
 }
 
@@ -2847,6 +3227,7 @@ if (require.main === module) {
     searchQuery,
     mergedQuery,
     listView,
+    issueLayout,
     rulesPath,
     question,
     perform,
@@ -2862,6 +3243,9 @@ if (require.main === module) {
     onKey,
     relayout,
     prView,
+    issueView,
+    switchView,
+    refresh,
     ciState,
     prMarks,
     toPr,

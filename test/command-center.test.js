@@ -149,6 +149,96 @@ test("the demo adapter lists made-up PRs and sends nothing", async () => {
   assert.deepEqual(await github.branchRules("acme/api-server", "main"), { rules: [], rulesets: [] });
 });
 
+// The issues of the tab's repos: a fork with issues off, and its upstream.
+const recordedIssues = require("./fixtures/issues-response.json");
+
+test("issues asks for every tab repo in one GraphQL call, and skips a repo with issues off", async () => {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify(recordedIssues) }));
+  const groups = await cc.githubCli({ run: gh.run }).issues(["me/api-server", "acme/api-server"]);
+  assert.equal(gh.calls.length, 1);
+  const args = gh.calls[0];
+  assert.deepEqual(args.slice(0, 2), ["api", "graphql"]);
+  const query = args.find((a) => a.startsWith("query="));
+  assert.match(query, /r0: repository\(owner: \$o0, name: \$n0\)/);
+  assert.match(query, /r1: repository\(owner: \$o1, name: \$n1\)/);
+  assert.match(query, /hasIssuesEnabled/);
+  assert.match(query, /issues\(first: 100, states: OPEN, orderBy: \{field: CREATED_AT, direction: DESC\}\)/);
+  for (const v of ["o0=me", "n0=api-server", "o1=acme", "n1=api-server"]) assert.ok(args.includes(v), v);
+  assert.deepEqual(
+    groups.map((g) => [g.repo, g.total, g.issues.length]),
+    [["Acme/api-server", 104, 3]],
+  );
+  assert.deepEqual(groups[0].labels, [
+    { name: "bug", color: "d73a4a" },
+    { name: "ui", color: "1d76db" },
+    { name: "good first issue", color: "7057ff" },
+    { name: "question", color: "" },
+  ]);
+  assert.deepEqual(groups[0].issues[0], {
+    number: 512,
+    title: "Login fails on Safari when cookies are blocked",
+    url: "https://github.com/Acme/api-server/issues/512",
+    repo: "Acme/api-server",
+    createdAt: Date.parse("2026-12-14T10:00:00Z"),
+    author: "maija",
+    assignees: ["teemu"],
+    comments: 4,
+    labels: [
+      { name: "bug", color: "d73a4a" },
+      { name: "ui", color: "1d76db" },
+    ],
+  });
+  // A deleted account is ghost, and a colour that is not hex is none.
+  assert.equal(groups[0].issues[1].author, "ghost");
+  assert.deepEqual(groups[0].issues[1].labels, [{ name: "question", color: "" }]);
+  assert.deepEqual(groups[0].issues[2].assignees, ["maija", "olli"]);
+});
+
+test("issues skips a repo GitHub cannot find, and fails only when it finds none", async () => {
+  const partial = {
+    data: { r0: null, r1: recordedIssues.data.r1 },
+    errors: [{ type: "NOT_FOUND", message: "Could not resolve to a Repository with the name 'gitlab/thing'." }],
+  };
+  const some = fakeGh(() => ({ stdout: JSON.stringify(partial), ...failed("gh: Could not resolve") }));
+  const groups = await cc.githubCli({ run: some.run }).issues(["gitlab/thing", "acme/api-server"]);
+  assert.deepEqual(groups.map((g) => g.repo), ["Acme/api-server"]);
+  const none = fakeGh(() => ({ stdout: JSON.stringify({ data: { r0: null }, errors: partial.errors }) }));
+  await assert.rejects(cc.githubCli({ run: none.run }).issues(["gitlab/thing"]), /Could not resolve to a Repository/);
+  const down = fakeGh(() => failed("error connecting to api.github.com"));
+  await assert.rejects(cc.githubCli({ run: down.run }).issues(["acme/api-server"]), /error connecting/);
+});
+
+test("issues of no repo, or of names that are not owner/name, ask GitHub nothing", async () => {
+  const gh = fakeGh();
+  assert.deepEqual(await cc.githubCli({ run: gh.run }).issues([]), []);
+  assert.deepEqual(await cc.githubCli({ run: gh.run }).issues(["not a repo"]), []);
+  assert.equal(gh.calls.length, 0);
+});
+
+test("openIssue shows the issue through Rex, and through gh when Rex cannot", async () => {
+  const issue = { number: 512, url: "https://github.com/acme/api/issues/512" };
+  const opened = [];
+  const gh = fakeGh();
+  await cc.githubCli({ run: gh.run, openUrl: async (url) => (opened.push(url), {}) }).openIssue(issue);
+  assert.deepEqual(opened, [issue.url]);
+  assert.equal(gh.calls.length, 0);
+  await cc.githubCli({ run: gh.run, openUrl: async () => ({ error: new Error("no client") }) }).openIssue(issue);
+  assert.deepEqual(gh.calls, [["issue", "view", issue.url, "--web"]]);
+});
+
+test("the demo adapter lists made-up issues for the repos it is asked for, and opens none", async () => {
+  const github = cc.githubDemo();
+  const groups = await github.issues(["acme/api-server"]);
+  assert.deepEqual(groups.map((g) => g.repo), ["acme/api-server"]);
+  const [{ issues, total }] = groups;
+  assert.ok(issues.length > 5);
+  assert.ok(total > issues.length, "the demo shows +N more");
+  assert.ok(issues.every((i, n) => n === 0 || issues[n - 1].createdAt >= i.createdAt), "newest first");
+  assert.ok(issues.some((i) => i.labels.length && i.assignees.length && i.comments));
+  assert.deepEqual(await github.issues([]), []);
+  await assert.rejects(github.openIssue(issues[0]), (err) => err.notSent === true && /Demo data: #\d+ is made up/.test(err.message));
+});
+
 test("parseToml reads strings, numbers, bools and arrays on many lines", () => {
   const cfg = cc.parseToml(`
 # a comment
@@ -318,6 +408,82 @@ test("listView counts expiry only for the PRs it shows", () => {
   const prs = [pr(1, { repo: "a/x" }), pr(2, { repo: "b/y", state: "MERGED", mergedAt: NOW - 1 * MIN })];
   assert.equal(view(prs, { scope: "repo", tabRepos: ["a/x"] }).nextExpiryAt, 0);
   assert.equal(view(prs).nextExpiryAt, NOW + 4 * MIN);
+});
+
+// The issues view: issues of the tab's repos, grouped by repo.
+const issue = (number, extra = {}) => ({
+  number,
+  title: `Issue ${number}`,
+  url: `i${number}`,
+  repo: "acme/api",
+  createdAt: NOW - (1000 - number) * MIN,
+  author: "maija",
+  assignees: [],
+  comments: 0,
+  labels: [],
+  ...extra,
+});
+const group = (repo, issues, extra = {}) => ({ repo, total: issues.length, labels: [], issues: issues.map((i) => ({ ...i, repo })), ...extra });
+
+test("issueLayout groups the issues by repo in the tab's order, newest created first, and skips a repo with none", () => {
+  const layout = cc.issueLayout([
+    group("acme/api", [issue(3, { createdAt: NOW - 50 * MIN }), issue(9, { createdAt: NOW - MIN })]),
+    group("acme/empty", []),
+    group("acme/web", [issue(4)]),
+  ]);
+  assert.deepEqual(numbers(layout.items), [9, 3, 4]);
+  assert.deepEqual(
+    layout.lines.map((l) => (l.kind === "issue" ? [l.kind, l.issue.number, l.index] : [l.kind, l.repo, l.count])),
+    [
+      ["repo", "acme/api", 2],
+      ["issue", 9, 0],
+      ["issue", 3, 1],
+      ["gap", undefined, undefined],
+      ["repo", "acme/web", 1],
+      ["issue", 4, 2],
+    ],
+  );
+  assert.deepEqual(cc.issueLayout([group("acme/empty", [])]).lines, []);
+});
+
+const pick = (l) => [l.selected, l.selectedUrl];
+
+test("issueLayout keeps the selection on its issue, and on its place when the issue leaves", () => {
+  const groups = [group("acme/api", [issue(3), issue(2), issue(1)])];
+  assert.deepEqual(pick(cc.issueLayout(groups, { selectedUrl: "i2", selected: 0 })), [1, "i2"]);
+  assert.deepEqual(pick(cc.issueLayout([group("acme/api", [issue(3), issue(1)])], { selectedUrl: "i2", selected: 1 })), [1, "i1"]);
+  assert.deepEqual(pick(cc.issueLayout([], { selectedUrl: "i2", selected: 1 })), [1, "i2"]);
+});
+
+test("an issue row is #number, title, labels and age; the labels go first when the pane is narrow", () => {
+  const now = Date.now();
+  const found = cc.issueLayout([
+    group("acme/api", [
+      issue(512, { title: "Login fails on Safari", createdAt: now - 3 * 24 * 60 * MIN, labels: [{ name: "bug", color: "d73a4a" }, { name: "ui", color: "" }] }),
+      issue(98, { title: "Export", createdAt: now - 40 * 24 * 60 * MIN }),
+    ]),
+  ]);
+  const s = { items: found.items, selected: 0 };
+  const rows = (w) => cc.issueView.rows(found.lines, s, w);
+  // Wide: the age shows, and the labels sit before it.
+  assert.deepEqual(rows(70), [
+    " acme/api 2",
+    `  #512 Login fails on Safari${" ".repeat(28)}  bug, ui   3d`,
+    `  #98  Export${" ".repeat(52)}  1mo`,
+  ]);
+  // Below 50 cells, no age.
+  assert.equal(rows(40)[1], "  #512 Login fails on Safari     bug, ui");
+  // Too narrow for the labels and the whole title: the labels go.
+  assert.equal(rows(34)[1], "  #512 Login fails on Safari      ");
+  // Narrower still: the title is cut.
+  assert.equal(rows(20)[1], "  #512 Login fails… ");
+  for (const w of [70, 40, 34, 20]) for (const row of rows(w).slice(1)) assert.equal(cc.width(row), w, `${w}: ${row}`);
+});
+
+test("long labels are cut to the room the title leaves", () => {
+  const labels = ["bug", "ui", "good first issue"].map((name) => ({ name, color: "" }));
+  const found = cc.issueLayout([group("acme/api", [issue(512, { title: "Login fails on Safari", labels })])]);
+  assert.equal(cc.issueView.rows(found.lines, { items: found.items, selected: 0 }, 45)[1], "  #512 Login fails on Safari   bug, ui, good…");
 });
 
 test("toPr reads when a PR merged", () => {
@@ -809,6 +975,7 @@ test("helpLines lists every key, the marks and the configuration, within the wid
 function fakeView(over = {}) {
   const calls = [];
   const view = {
+    name: "things",
     header: () => ({ title: "Things", count: " 3 +1 more", note: "here" }),
     rows: (lines, s, w) => lines.map((l) => `row ${l.name} ${w}${l.index === s.selected ? " *" : ""}`),
     empty: () => ["nothing here"],
@@ -823,8 +990,9 @@ function fakeView(over = {}) {
   return { view, calls };
 }
 
-// A pane state on `view`, with three things in one group.
-function paneOf(view, over = {}) {
+// A pane state on `view`, with three things in one group. `load` is the
+// view's load status.
+function paneOf(view, { load = {}, ...over } = {}) {
   const items = ["a", "b", "c"].map((name) => ({ name, url: `u/${name}` }));
   return {
     view,
@@ -834,10 +1002,7 @@ function paneOf(view, over = {}) {
     selected: 1,
     selectedUrl: "u/b",
     scroll: 0,
-    loaded: true,
-    loading: false,
-    error: "",
-    fetchedAt: 0,
+    loads: { [view.name]: { loaded: true, loading: false, error: "", fetchedAt: 0, again: false, ...load } },
     confirm: null,
     flash: "",
     help: false,
@@ -850,7 +1015,7 @@ function paneOf(view, over = {}) {
 test("the header takes its title, count and note from the view, and keeps the status", () => {
   const { view } = fakeView();
   assert.equal(cc.header(40, paneOf(view)), " Things 3 +1 more · here".padEnd(40));
-  assert.match(cc.header(40, paneOf(view, { loading: true })), /^ Things 3 \+1 more · here +refreshing…$/);
+  assert.match(cc.header(40, paneOf(view, { load: { loading: true } })), /^ Things 3 \+1 more · here +refreshing…$/);
   assert.equal(cc.header(20, paneOf(fakeView({ header: () => ({ title: "Things", count: "", note: "" }) }).view)), " Things".padEnd(20));
 });
 
@@ -949,10 +1114,143 @@ test("the PR view's header and hint are the list's as before", () => {
   const pane = (over) => paneOf(cc.prView, { items: prs, hidden: 0, scope: "all", tabRepos: null, ...over });
   assert.deepEqual(cc.prView.header(pane({})), { title: "Pull requests", count: " 2", note: "" });
   assert.deepEqual(cc.prView.header(pane({ hidden: 7, scope: "repo", tabRepos: ["acme/web"] })), { title: "Pull requests", count: " 2 +7 more", note: "acme/web" });
-  assert.equal(cc.prView.header(pane({ loaded: false })).count, "");
-  assert.equal(cc.prView.hint(pane({})), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f this repo  r refresh  q quit");
-  assert.equal(cc.prView.hint(pane({ scope: "repo" })), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f all  r refresh  q quit");
-  assert.deepEqual(Object.keys(cc.prView.keys).sort(), ["M", "a", "f", "m"]);
+  assert.equal(cc.prView.header(pane({ load: { loaded: false } })).count, "");
+  assert.equal(cc.prView.hint(pane({})), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f this repo  i issues  r refresh  q quit");
+  assert.equal(cc.prView.hint(pane({ scope: "repo" })), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f all  i issues  r refresh  q quit");
+  assert.deepEqual(Object.keys(cc.prView.keys).sort(), ["M", "a", "f", "i", "m"]);
+});
+
+// The issues view, in a pane state of its own.
+function issuePane(over = {}) {
+  const s = {
+    view: cc.issueView,
+    cfg: cc.makeConfig({}),
+    items: [],
+    lines: [],
+    selected: 0,
+    selectedUrl: "",
+    scroll: 0,
+    loads: {},
+    places: {},
+    prs: [],
+    hidden: 0,
+    scope: "all",
+    tabRepos: ["me/api", "acme/api"],
+    issueRepos: ["me/api", "acme/api"],
+    issueGroups: [],
+    confirm: null,
+    flash: "",
+    help: false,
+    helpScroll: 0,
+    input: 0,
+    ...over,
+  };
+  return s;
+}
+const loaded = (s, status = {}) => {
+  s.loads.issues = { loaded: true, loading: false, error: "", fetchedAt: 0, again: false, ...status };
+  cc.relayout(s);
+  return s;
+};
+
+test("the issues view's header counts the issues, says how many more there are, and names their repos", () => {
+  const s = issuePane({ issueGroups: [group("acme/api", [issue(3), issue(2), issue(1)], { total: 104 })] });
+  assert.deepEqual(cc.issueView.header(s), { title: "Issues", count: "", note: "me/api +1" });
+  loaded(s);
+  assert.deepEqual(cc.issueView.header(s), { title: "Issues", count: " 3 +101 more", note: "acme/api" });
+  s.issueGroups[0].total = 3;
+  assert.equal(cc.issueView.header(s).count, " 3");
+  assert.match(cc.header(60, s), /^ Issues 3 · acme\/api +$/);
+});
+
+test("the issues view says why it has no issues to show", () => {
+  const empty = (s) => cc.issueView.empty(s, 60);
+  assert.deepEqual(empty(issuePane({ tabRepos: null })), ["  Finding the repo of this tab…"]);
+  assert.deepEqual(empty(issuePane({ tabRepos: [] })), ["  No repo in this tab · i back to PRs"]);
+  assert.deepEqual(empty(issuePane()), ["  Loading issues…"]);
+  assert.deepEqual(empty(issuePane({ loads: { issues: { loaded: false, loading: false, error: "gh timed out" } } })), ["  gh timed out", "  r to retry"]);
+  assert.deepEqual(empty(loaded(issuePane())), ["  No issues on GitHub for me/api +1", "  issues are turned off, or the repo is not on GitHub"]);
+  assert.deepEqual(empty(loaded(issuePane({ issueGroups: [group("acme/api", [])] }))), ["  No open issues in acme/api"]);
+});
+
+test("the issues view shows no issues of another tab's repos, and loads the tab's", () => {
+  const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(1)])] }));
+  assert.equal(s.items.length, 1);
+  s.tabRepos = ["acme/web"];
+  cc.relayout(s);
+  assert.deepEqual(s.items, []);
+  assert.deepEqual(cc.body(60, 10, s), ["  Loading issues…"]);
+  assert.equal(cc.issueView.header(s).count, "");
+});
+
+test("the issues view's hint goes back to PRs, and m, M, a and f do nothing in it", () => {
+  const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(2), issue(1)])] }));
+  assert.equal(cc.issueView.hint(s), "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit");
+  assert.deepEqual(Object.keys(cc.issueView.keys), ["i"]);
+  const before = JSON.stringify(s);
+  for (const key of ["m", "M", "a", "f"]) cc.onKey(key, () => assert.fail("quit"), s);
+  assert.equal(JSON.stringify({ ...s, input: 0 }), JSON.stringify({ ...JSON.parse(before), input: 0 }));
+  const help = cc.helpLines(70, s).join("\n");
+  assert.ok(help.includes("Open the selected issue"));
+  for (const key of ["m ", "M ", "a ", "f "]) assert.ok(!help.includes(`  ${key} `), key);
+});
+
+test("i switches to the issues of the tab's repo and back, loads the view it shows, and remembers it", async (t) => {
+  const dir = tempDir(t);
+  cc.useSettings(cc.settingsOf({ HOME: dir, COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const s = issuePane({ view: cc.prView, tabRepos: null, issueRepos: null });
+  t.after(() => [s.refreshTimer, s.flashTimer].forEach(clearTimeout));
+  const quit = () => assert.fail("quit");
+  await cc.onKey("i", quit, s);
+  assert.equal(s.view, cc.issueView);
+  assert.deepEqual(Object.keys(s.loads), ["issues"], "only the view on screen loads");
+  assert.equal(s.flash, "Showing issues");
+  assert.match(cc.header(70, s), /^ Issues 8 \+8 more · acme\/api-server /);
+  const body = cc.body(70, 20, s);
+  assert.equal(body[0], " acme/api-server 8");
+  assert.match(body[1], /^ {2}#512 Login fails on Safari/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".local/state/rex/command-center/view.json"), "utf8")), { view: "issues" });
+  cc.onKey("j", quit, s);
+  await cc.onKey("i", quit, s);
+  assert.equal(s.view, cc.prView);
+  assert.equal(s.flash, "Showing pull requests");
+  assert.ok(s.loads.prs.loaded);
+  assert.equal(cc.prView.hint(s).includes("i issues"), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, ".local/state/rex/command-center/view.json"), "utf8")), { view: "prs" });
+  await cc.onKey("i", quit, s);
+  assert.equal(s.items[s.selected].number, 509, "back where you left it");
+});
+
+test("on a tab switch the issues view looks up the new tab's repos and shows their issues, with no key", async (t) => {
+  cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  // A tab with no repo, then demo's tab with its made-up repo.
+  const s = loaded(issuePane({ tabRepos: [], issueRepos: [] }));
+  t.after(() => clearTimeout(s.refreshTimer));
+  assert.deepEqual(cc.body(60, 10, s), ["  No repo in this tab · i back to PRs"]);
+  await cc.issueView.tab(s, "w2");
+  assert.deepEqual(s.tabRepos, ["acme/api-server"]);
+  assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+test("the refresh timer loads only the view on screen", async (t) => {
+  cc.useSettings(cc.settingsOf({ HOME: tempDir(t) }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const loads = [];
+  const nothing = () => ({ items: [], lines: [], selected: 0, selectedUrl: "", nextExpiryAt: 0 });
+  const named = (name) => fakeView({ name, load: async () => loads.push(name), ready() {}, layout: nothing }).view;
+  const [a, b] = [named("a"), named("b")];
+  const s = paneOf(a);
+  s.loads = {};
+  await cc.refresh(s);
+  assert.deepEqual(loads, ["a"]);
+  s.view = b;
+  t.mock.timers.tick(s.cfg.refresh_seconds * 1000);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(loads, ["a", "b"]);
+  clearTimeout(s.refreshTimer);
 });
 
 // Settings: what the list takes from its environment. A home folder in the

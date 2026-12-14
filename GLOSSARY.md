@@ -40,4 +40,8 @@ _Avoid_: offline mode
 Whether the list shows all PRs or only those of the repositories of the tab you are in.
 
 **View**:
-What the list shows and how its keys act on it: its header, rows, details, hint, help and keys, and how it loads its data. The selection, scrolling, questions, messages, the help panel and following are the list's, whatever the view. The PR view is the only one so far.
+What the list shows and how its keys act on it: its header, rows, details, hint, help and keys, and how it loads its data. The selection, scrolling, questions, messages, the help panel and following are the list's, whatever the view. There are two: the PR view and the issues view, and `i` switches between them.
+
+**Issues view**:
+The open issues of the repositories of the tab you are in, read-only, grouped by repository.
+_Avoid_: issue list (for the view)
