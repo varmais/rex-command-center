@@ -1020,6 +1020,8 @@ function peerBridge(answer = (req) => ({ id: req.id, result: { echo: req } })) {
       peer.socket.destroy();
       exit({ fail: "" });
     };
+    // Like nc, it ends when it cannot connect: "close" comes next.
+    peer.socket.on("error", () => {});
     peer.socket.on("close", () => exit({ fail: "" }));
     peers.push(peer);
     return { stop: peer.die, exited: peer.exited };
@@ -1127,6 +1129,51 @@ test("a bridge that cannot run turns the Rex features off, says why, and is not 
   await assert.rejects(bridge.call("session.list"), /nc -U failed/);
   clock.tick(60000);
   assert.equal(starts, 1);
+});
+
+test("a bridge that fails after an earlier one connected starts again in 5 seconds, and the Rex features stay on", async (t) => {
+  const clock = fakeClock();
+  const { start: startPeer, peers } = peerBridge();
+  let starts = 0;
+  // The second bridge ends without connecting, and says why.
+  const start = (sock) => {
+    starts += 1;
+    if (starts === 2) return { stop() {}, exited: Promise.resolve({ fail: "nc -U ended without connecting" }) };
+    return startPeer(sock);
+  };
+  const changes = [];
+  const bridge = cc.bridgeConnection({ start, timers: clock, onChange: () => changes.push(bridge.off) });
+  t.after(() => bridge.close());
+  await bridge.open();
+  peers[0].die();
+  await until(() => !bridge.up, "the bridge to stop");
+  await until(() => true);
+  clock.tick(5000);
+  assert.equal(starts, 2);
+  await until(() => clock.pending === 1, "the next restart");
+  assert.equal(bridge.off, "");
+  assert.deepEqual(changes, []);
+  clock.tick(5000);
+  assert.equal(starts, 3);
+  await until(() => bridge.up, "the third bridge");
+  assert.equal((await bridge.call("session.list")).echo.method, "session.list");
+});
+
+test("a bridge that starts again connects even after the socket file was deleted", async (t) => {
+  const { bridge, clock, peers } = await openBridge(t);
+  const sock = peers[0].sock;
+  // The OS cleans its temp folder under a list that has run for days.
+  fs.unlinkSync(sock);
+  peers[0].die();
+  await until(() => !bridge.up, "the bridge to stop");
+  await until(() => true);
+  clock.tick(5000);
+  await until(() => bridge.up, "the new bridge");
+  assert.equal(peers.at(-1).sock, sock);
+  assert.ok(fs.statSync(sock).isSocket());
+  assert.equal(fs.statSync(sock).mode & 0o077, 0);
+  assert.equal((await bridge.call("session.list")).echo.method, "session.list");
+  assert.equal(bridge.off, "");
 });
 
 test("the socket is in the OS temp folder, one per connection, and goes when the connection closes", async () => {

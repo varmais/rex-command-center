@@ -1095,12 +1095,16 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
   const pending = new Map();
   const listeners = [];
   let server = null;
+  // The inode of the socket file that the server listens on.
+  let listening = 0;
   let conn = null;
   let bridge = null;
   let nextId = 0;
   let restart = null;
   let closed = false;
-  // Whether the bridge that runs now has connected.
+  // Whether a bridge has connected in this process. Then nc works, and a
+  // bridge that fails later met something that can pass: a Rex server that
+  // restarts, or a socket that went.
   let reached = false;
   // Why the bridge cannot run, once it said so. "" while it can.
   let off = "";
@@ -1111,16 +1115,22 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
   function launch() {
     restart = null;
     if (closed) return;
+    if (socketGone()) {
+      // Nobody can connect to a socket without its file: listen again.
+      server.close();
+      return listen(launch, () => {
+        if (!closed) restart = timers.setTimeout(launch, BRIDGE_RESTART_MS);
+      });
+    }
     const started = start(sock);
     bridge = started;
-    reached = false;
     started.exited.then(({ fail = "" } = {}) => {
       if (bridge !== started) return;
       bridge = null;
       opened();
       conn?.destroy();
       if (closed) return;
-      // A bridge that connected once can run: whatever ended it can pass.
+      // Once a bridge connected, a fail is one more stop: try again later.
       if (fail && !reached) {
         // Without a usable nc, a new bridge would fail in the same way.
         off = fail;
@@ -1138,6 +1148,30 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
       // Gone already.
     }
   };
+
+  // Listens on `sock` with a new server, then runs `then()`, or `failed(err)`.
+  function listen(then, failed) {
+    // A socket of an old process with the same ID, or of an old server.
+    removeSocket();
+    server = net.createServer(onConnection);
+    server.once("error", failed);
+    server.listen(sock, () => {
+      // Only you can connect to it.
+      fs.chmodSync(sock, 0o600);
+      listening = fs.statSync(sock).ino;
+      then();
+    });
+  }
+
+  // Whether the socket file of the server went. macOS deletes files in its
+  // temp folder that nobody used for days, and a list can run that long.
+  function socketGone() {
+    try {
+      return fs.statSync(sock).ino !== listening;
+    } catch {
+      return true;
+    }
+  }
 
   function onConnection(socket) {
     if (!bridge || conn) return socket.destroy();
@@ -1216,22 +1250,19 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
           timers.clearTimeout(wait);
           resolve();
         };
-        // A socket of an old process with the same ID.
-        removeSocket();
-        server = net.createServer(onConnection);
-        server.once("error", (err) => {
-          // No socket, no bridge: the Rex features stay off.
-          off = `cannot listen on ${sock}: ${err.message}`;
-          onChange();
-          opened();
-        });
-        server.listen(sock, () => {
-          // Only you can connect to it.
-          fs.chmodSync(sock, 0o600);
-          process.on("exit", removeSocket);
-          wait = timers.setTimeout(opened, BRIDGE_TIMEOUT_MS);
-          launch();
-        });
+        listen(
+          () => {
+            process.on("exit", removeSocket);
+            wait = timers.setTimeout(opened, BRIDGE_TIMEOUT_MS);
+            launch();
+          },
+          (err) => {
+            // No socket, no bridge: the Rex features stay off.
+            off = `cannot listen on ${sock}: ${err.message}`;
+            onChange();
+            opened();
+          },
+        );
       });
     },
     // Stops the bridge and removes the socket. Synchronous, so that it can
