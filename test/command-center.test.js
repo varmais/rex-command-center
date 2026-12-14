@@ -583,25 +583,128 @@ test("detailLine says branch, size, author, review, merge state and labels", () 
   assert.equal(cc.detailLine({ ...pr, state: "MERGED", labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · merged");
   assert.equal(cc.detailLine({ ...pr, draft: true, labels: [] }), "fix/login → main · +120 −30 · 4 files · @ann · draft");
   assert.equal(cc.detailLine(null), "");
+  // The same conflict rule as m: CONFLICTING counts while the state is UNKNOWN.
+  assert.match(cc.detailLine({ ...pr, mergeable: "CONFLICTING", mergeState: "UNKNOWN", labels: [] }), /· review required · merge conflicts ·/);
 });
 
-test("merge and approve refuse what GitHub would refuse", () => {
-  const pr = { number: 5, state: "OPEN", draft: false, mergeable: "MERGEABLE", byOther: true };
-  assert.equal(cc.mergeRefusal(pr), "");
-  assert.match(cc.mergeRefusal({ ...pr, draft: true }), /draft/);
-  assert.match(cc.mergeRefusal({ ...pr, mergeable: "CONFLICTING" }), /conflicts/);
-  assert.match(cc.mergeRefusal({ ...pr, state: "MERGED" }), /is merged/);
-  assert.equal(cc.approveRefusal(pr), "");
-  assert.match(cc.approveRefusal({ ...pr, byOther: false }), /your own PR/);
-  assert.match(cc.approveRefusal({ ...pr, state: "CLOSED" }), /is closed/);
+// A PR that GitHub blocks, by someone else, in a repo that allows all methods.
+const blockedPr = {
+  number: 5,
+  repo: "acme/web",
+  url: "https://github.com/acme/web/pull/5",
+  base: "main",
+  state: "OPEN",
+  draft: false,
+  mergeable: "MERGEABLE",
+  mergeState: "BLOCKED",
+  byOther: true,
+  canAdmin: false,
+  methods: [],
+};
+
+// A fake GitHub port: branchRules answers with `rules` and `rulesets`, and
+// each action is recorded in `sent`.
+function fakeGithub({ rules = [], rulesets = [], fail = null } = {}) {
+  const sent = [];
+  return {
+    sent,
+    branchRules: async () => (fail ? Promise.reject(new Error(fail)) : { rules, rulesets }),
+    merge: async (pr, method, { admin = false } = {}) => {
+      if (fail) throw new Error(fail);
+      sent.push(["merge", pr.number, method, admin]);
+    },
+    approve: async (pr) => {
+      if (fail) throw new Error(fail);
+      sent.push(["approve", pr.number]);
+    },
+  };
+}
+
+const ask = (kind, pr, opts = {}) =>
+  cc.question(kind, pr, { cfg: cc.makeConfig(opts.cfg || {}), github: opts.github || fakeGithub() });
+
+test("m asks for the methods the repository allows, merge_method first", async () => {
+  const q = await ask("merge", blockedPr);
+  assert.equal(q.prompt, "Merge #5 of acme/web: s squash · c merge commit · r rebase · any other key cancels");
+  assert.equal(q.danger, false);
+  assert.deepEqual(Object.keys(q.answers), ["s", "c", "r"]);
+  assert.deepEqual([q.answers.c.method, q.answers.c.admin], ["merge", false]);
+  const keys = async (pr, cfg) => Object.keys((await ask("merge", pr, { cfg })).answers);
+  assert.deepEqual(await keys(blockedPr, { merge_method: "rebase" }), ["r", "c", "s"]);
+  assert.deepEqual(await keys({ ...blockedPr, methods: ["merge", "rebase"] }), ["c", "r"]);
 });
 
-test("mergeChoices offers the methods the repository allows, merge_method first", () => {
-  const keys = (pr, preferred) => cc.mergeChoices(pr, preferred).map((c) => `${c.key}:${c.method}`);
-  assert.deepEqual(keys({ methods: [] }, "squash"), ["s:squash", "c:merge", "r:rebase"]);
-  assert.deepEqual(keys({ methods: [] }, "rebase"), ["r:rebase", "c:merge", "s:squash"]);
-  assert.deepEqual(keys({ methods: ["merge", "rebase"] }, "squash"), ["c:merge", "r:rebase"]);
-  assert.deepEqual(keys({}, "merge"), ["c:merge", "s:squash", "r:rebase"]);
+test("m and M refuse what GitHub would refuse, and say why", async () => {
+  const message = async (kind, pr) => (await ask(kind, pr)).message;
+  for (const kind of ["merge", "admin"]) {
+    assert.match(await message(kind, { ...blockedPr, draft: true }), /#5 is a draft/);
+    assert.match(await message(kind, { ...blockedPr, state: "MERGED" }), /#5 is merged/);
+    assert.match(await message(kind, { ...blockedPr, mergeable: "CONFLICTING" }), /#5 has merge conflicts/);
+    // GitHub can say DIRTY before it says CONFLICTING: one rule for both.
+    assert.match(await message(kind, { ...blockedPr, mergeable: "UNKNOWN", mergeState: "DIRTY" }), /#5 has merge conflicts/);
+  }
+  assert.match(await message("admin", { ...blockedPr, mergeState: "CLEAN" }), /#5 is ready to merge: m merges it without admin/);
+});
+
+test("a asks for y, and refuses your own PR or a closed one", async () => {
+  const q = await ask("approve", blockedPr);
+  assert.match(q.prompt, /^Approve #5 of acme\/web by @/);
+  assert.deepEqual(Object.keys(q.answers), ["y"]);
+  assert.match((await ask("approve", { ...blockedPr, byOther: false })).message, /your own PR/);
+  assert.match((await ask("approve", { ...blockedPr, state: "CLOSED" })).message, /#5 is closed/);
+});
+
+test("M asks in red when you can bypass every ruleset that blocks the merge", async () => {
+  // An org baseline (no force push, no deletion) and a PR gate (reviews and
+  // checks), as GitHub lists them. viewerCanMergeAsAdmin is false for a PR
+  // that only rulesets block, also for a bypass actor: the ruleset decides.
+  const rules = [
+    { type: "non_fast_forward", ruleset_id: 1 },
+    { type: "deletion", ruleset_id: 1 },
+    { type: "pull_request", ruleset_id: 2 },
+    { type: "required_status_checks", ruleset_id: 2 },
+  ];
+  const baseline = { id: 1, name: "baseline", current_user_can_bypass: "never" };
+  const gate = (bypass) => ({ id: 2, name: "pr-gate", current_user_can_bypass: bypass });
+  const admin = (rulesets, pr = blockedPr) => ask("admin", pr, { github: fakeGithub({ rules, rulesets }) });
+
+  const q = await admin([baseline, gate("pull_requests_only")]);
+  assert.equal(q.danger, true);
+  assert.equal(q.prompt, "ADMIN MERGE #5 of acme/web, past pr-gate on main: s squash · c merge commit · r rebase · any other key cancels");
+  assert.deepEqual([q.answers.s.method, q.answers.s.admin], ["squash", true]);
+  assert.ok((await admin([gate("always")])).prompt);
+  assert.equal((await admin([gate("never")], { ...blockedPr, canAdmin: true })).message, "Cannot merge #5 as admin: you cannot bypass pr-gate on main");
+});
+
+test("M falls back to classic branch protection, and says when it cannot read the rules", async () => {
+  const none = fakeGithub();
+  assert.match((await ask("admin", { ...blockedPr, canAdmin: true }, { github: none })).prompt, /past the rules of main/);
+  assert.equal((await ask("admin", blockedPr, { github: none })).message, "Cannot merge #5 as admin: GitHub does not let you merge past the rules of main");
+  const down = fakeGithub({ fail: "HTTP 502" });
+  assert.equal((await ask("admin", blockedPr, { github: down })).message, "Could not read the rules of main in acme/web: HTTP 502");
+});
+
+test("perform sends the chosen answer to GitHub and says how it went", async () => {
+  const github = fakeGithub();
+  const q = await ask("merge", blockedPr);
+  assert.equal(q.answers.s.doing, "Merging (squash)");
+  assert.deepEqual(await cc.perform(q.answers.s, blockedPr, github), { ok: true, message: "Merged (squash) #5" });
+  const y = (await ask("approve", blockedPr)).answers.y;
+  assert.deepEqual(await cc.perform(y, blockedPr, github), { ok: true, message: "Approved #5" });
+  assert.deepEqual(github.sent, [
+    ["merge", 5, "squash", false],
+    ["approve", 5],
+  ]);
+  const refused = await cc.perform(q.answers.s, blockedPr, fakeGithub({ fail: "Pull request is not mergeable" }));
+  assert.deepEqual(refused, { ok: false, message: "Could not merge #5: Pull request is not mergeable" });
+});
+
+test("perform in demo mode says that nothing was sent", async () => {
+  const q = await ask("merge", blockedPr);
+  assert.deepEqual(await cc.perform(q.answers.s, blockedPr, cc.githubDemo()), {
+    ok: false,
+    message: "Demo data: #5 is made up, nothing was sent",
+  });
 });
 
 test("toPr reads the merge methods and the admin merge of a PR", () => {
@@ -620,38 +723,6 @@ test("toPr reads the merge methods and the admin merge of a PR", () => {
     cc.toPr({ number: 1, url: "u", repository: { ...all, squashMergeAllowed: false, rebaseMergeAllowed: false } }).methods,
     ["merge"],
   );
-});
-
-test("bypassVerdict: the rulesets that block a merge decide, then classic protection", () => {
-  // The rules of a branch with an org baseline (no force push, no deletion)
-  // and a PR gate (reviews and checks), as GitHub lists them.
-  const rules = [
-    { type: "non_fast_forward", ruleset_id: 1 },
-    { type: "deletion", ruleset_id: 1 },
-    { type: "pull_request", ruleset_id: 2 },
-    { type: "required_status_checks", ruleset_id: 2 },
-    { type: "non_fast_forward", ruleset_id: 2 },
-  ];
-  const gate = (bypass) => ({ id: 2, name: "pr-gate", current_user_can_bypass: bypass });
-  const baseline = { id: 1, name: "baseline", current_user_can_bypass: "never" };
-
-  // viewerCanMergeAsAdmin is false for a PR that only rulesets block, also
-  // for a bypass actor. The ruleset says yes.
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [baseline, gate("pull_requests_only")], base: "main" }), {
-    ok: true,
-    past: ["pr-gate"],
-  });
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("always")] }), { ok: true, past: ["pr-gate"] });
-  assert.deepEqual(cc.bypassVerdict({ rules, rulesets: [gate("never")], base: "main", canAdmin: true }), {
-    ok: false,
-    reason: "you cannot bypass pr-gate on main",
-  });
-  // No ruleset blocks: classic branch protection decides.
-  assert.deepEqual(cc.bypassVerdict({ rules: rules.slice(0, 2), rulesets: [], canAdmin: true }), { ok: true, past: [] });
-  assert.deepEqual(cc.bypassVerdict({ rules: [], rulesets: [], base: "main" }), {
-    ok: false,
-    reason: "GitHub does not let you merge past the rules of main",
-  });
 });
 
 test("rulesPath keeps the slashes of a branch and encodes the rest", () => {

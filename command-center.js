@@ -214,7 +214,7 @@ function prMarks(pr) {
   if (pr.state === "MERGED") return { review: "", ci: MERGED_MARK, comments: "" };
   return {
     review: REVIEW_MARKS[pr.review] || "",
-    ci: pr.mergeable === "CONFLICTING" ? CONFLICT_MARK : CI_MARKS[pr.ci] || "",
+    ci: hasConflicts(pr) ? CONFLICT_MARK : CI_MARKS[pr.ci] || "",
     comments: pr.comments > 0 ? COMMENTS_MARK : "",
   };
 }
@@ -745,18 +745,15 @@ const REVIEW_WORDS = {
 // What mergeStateStatus says about the merge button. BLOCKED is most often a
 // review or a required check that the PR still waits for.
 function mergeWords(pr) {
+  if (hasConflicts(pr)) return "merge conflicts";
+  if (READY_STATES.includes(pr.mergeState)) return "ready to merge";
   switch (pr.mergeState) {
-    case "CLEAN":
-    case "HAS_HOOKS":
-      return "ready to merge";
     case "UNSTABLE":
       return "ready to merge, some checks failed";
     case "BEHIND":
       return `behind ${pr.base || "its base"}`;
     case "BLOCKED":
       return "blocked";
-    case "DIRTY":
-      return "merge conflicts";
     default:
       return "";
   }
@@ -1295,6 +1292,12 @@ const ui = {
   hidden: 0,
   // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
+  // Counts the keys and clicks, so a question that waited for GitHub knows
+  // whether you did something else meanwhile.
+  input: 0,
+  // A refresh was asked for while one ran: run another when it ends, so
+  // the list shows what a merge changed.
+  refreshAgain: false,
   // "all", or "repo": only the PRs of the repositories of the tab you are in.
   scope: "all",
   // The repositories of the tab you are in, in lower case. null until the
@@ -1360,7 +1363,11 @@ function relayout() {
 }
 
 async function refresh() {
-  if (ui.loading) return;
+  if (ui.loading) {
+    ui.refreshAgain = true;
+    return;
+  }
+  ui.refreshAgain = false;
   clearTimeout(ui.refreshTimer);
   const first = !ui.loaded;
   ui.cfg = loadConfig();
@@ -1381,6 +1388,7 @@ async function refresh() {
   // The list starts on the PR of the tab you are in.
   if (first && ui.loaded) selectTabPr();
   syncFollower();
+  if (ui.refreshAgain) return refresh();
   ui.refreshTimer = setTimeout(refresh, ui.cfg.refresh_seconds * 1000);
 }
 
@@ -1638,23 +1646,20 @@ async function toggleScope() {
 // ---------------------------------------------------------------------------
 // Actions
 //
-// `m` merges the selected PR and `a` approves it, through `gh`, as you. Each
-// asks first: the hint line shows the keys that answer, and any other key
-// cancels. `m` asks for the merge method: `s` squash, `c` merge commit, `r`
-// rebase, only the ones the repository allows. Merge commit is not `m`, so
-// that `m` pressed twice cancels and does not merge. `a` asks for `y`. The
-// list checks what it knows first (a draft, a merge conflict, your own PR),
-// and GitHub decides the rest: a required review or check that is missing
-// makes `gh` fail, and the hint line shows why.
+// `m` merges the selected PR, `M` merges it as admin and `a` approves it,
+// through the GitHub port, as you. Each asks first: the hint line shows the
+// keys that answer, and any other key cancels. `m` asks for the merge
+// method: `s` squash, `c` merge commit, `r` rebase, only the ones the
+// repository allows. Merge commit is not `m`, so that `m` pressed twice
+// cancels and does not merge. `a` asks for `y`.
+//
+// question() decides what a key may do to a PR and what it asks; perform()
+// sends the answer to GitHub. Neither touches the screen, so the tests go
+// through them. The list refuses what it knows GitHub would refuse (a
+// draft, merge conflicts, your own PR, a ruleset you cannot bypass), and
+// GitHub decides the rest: a required review or check that is missing makes
+// the merge fail, and the hint line shows why.
 // ---------------------------------------------------------------------------
-
-// `choices` maps each key that answers to what it does.
-// `danger` shows the question in red.
-function ask(prompt, choices, danger = false) {
-  clearTimeout(ui.flashTimer);
-  ui.flash = "";
-  ui.confirm = { prompt, choices, danger };
-}
 
 // The key and the words of each merge method, in the order GitHub shows them.
 const METHOD_CHOICES = {
@@ -1675,64 +1680,34 @@ function mergeChoices(pr, preferred) {
     .map((method) => ({ method, ...METHOD_CHOICES[method] }));
 }
 
-// Why `m` cannot merge `pr`, or "" when it can try.
+// The merge states in which a PR merges without going past any rule.
+const READY_STATES = ["CLEAN", "HAS_HOOKS"];
+
+// Whether `pr` has merge conflicts. GitHub can report them in either field
+// first, so the keys, the marks and the detail line all ask this.
+function hasConflicts(pr) {
+  return pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY";
+}
+
+// Why no key can act on `pr` because it is not open, or "".
+function notOpen(pr) {
+  return pr.state === "OPEN" ? "" : `#${pr.number} is ${String(pr.state || "closed").toLowerCase()}`;
+}
+
+// Why `m` and `M` cannot merge `pr`, or "" when they can try.
 function mergeRefusal(pr) {
-  if (pr.state !== "OPEN") return `#${pr.number} is ${String(pr.state || "closed").toLowerCase()}`;
+  if (notOpen(pr)) return notOpen(pr);
   if (pr.draft) return `#${pr.number} is a draft: mark it ready for review first`;
-  if (pr.mergeable === "CONFLICTING") return `#${pr.number} has merge conflicts`;
+  if (hasConflicts(pr)) return `#${pr.number} has merge conflicts`;
   return "";
 }
 
 // Why `a` cannot approve `pr`, or "" when it can try.
 function approveRefusal(pr) {
-  if (pr.state !== "OPEN") return `#${pr.number} is ${String(pr.state || "closed").toLowerCase()}`;
+  if (notOpen(pr)) return notOpen(pr);
   if (!pr.byOther) return `#${pr.number} is your own PR: GitHub does not let you approve it`;
   return "";
 }
-
-// Send an action on `pr` to GitHub, and refresh when it worked. `words` are
-// the forms of the verb: { doing: "Merging", done: "Merged", verb: "merge" }.
-async function act(pr, words, send) {
-  flash(`${words.doing} #${pr.number}…`);
-  try {
-    await send();
-  } catch (err) {
-    return flash(err.notSent ? err.message : `Could not ${words.verb} #${pr.number}: ${err.message}`);
-  }
-  flash(`${words.done} #${pr.number}`);
-  refresh();
-}
-
-// The answers to a merge question: the key of each method that the
-// repository allows runs `gh pr merge` with it, and with `--admin` when
-// `admin`. `keys` are the words of the question.
-function methodAnswers(pr, admin) {
-  const choices = mergeChoices(pr, ui.cfg.merge_method);
-  const as = admin ? " as admin" : "";
-  const answers = Object.fromEntries(
-    choices.map((c) => [
-      c.key,
-      () =>
-        act(pr, { doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" }, () =>
-          github.merge(pr, c.method, { admin }),
-        ),
-    ]),
-  );
-  return { answers, keys: choices.map((c) => `${c.key} ${c.label}`) };
-}
-
-// `m` asks for a method, and merges the way the merge button does.
-function mergeSelected() {
-  const pr = ordered()[ui.selected];
-  if (!pr) return;
-  const refusal = mergeRefusal(pr);
-  if (refusal) return flash(refusal);
-  const { answers, keys } = methodAnswers(pr, false);
-  ask(`Merge #${pr.number} of ${pr.repo}: ${keys.join(" · ")} · any other key cancels`, answers);
-}
-
-// The merge states in which a PR merges without going past any rule.
-const READY_STATES = ["CLEAN", "HAS_HOOKS"];
 
 // The rule types that do not stop a merge: a ruleset with only these (no
 // deletion, no force push, no creation) need not be bypassed.
@@ -1767,39 +1742,95 @@ function rulesPath(repo, base) {
   return `repos/${repo}/rules/branches/${base.split("/").map(encodeURIComponent).join("/")}?per_page=100`;
 }
 
-// `M` merges the selected PR past the rules of its base branch, with
-// `gh pr merge --admin`. It first asks GitHub which rulesets block the merge
-// and whether you can bypass each, then asks for the method, in red. A PR
-// that is ready to merge does not need it.
-async function adminMergeSelected() {
+// What a key asks before it acts on `pr`. `kind` is "merge" (`m`), "admin"
+// (`M`) or "approve" (`a`). Resolves { message } with why the key cannot act,
+// or { prompt, danger, answers }: `answers` maps each key that answers to an
+// action for perform(), and `danger` shows the question in red. Only
+// "admin" asks GitHub, for the rules of the base branch: it asks which
+// rulesets block the merge and whether you can bypass each, and does not
+// offer what a plain `m` can do. Never rejects.
+async function question(kind, pr, { cfg, github }) {
+  if (kind === "approve") {
+    const refusal = approveRefusal(pr);
+    if (refusal) return { message: refusal };
+    return {
+      prompt: `Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`,
+      danger: false,
+      answers: { y: { kind: "approve", doing: "Approving", done: "Approved", verb: "approve" } },
+    };
+  }
+  const refusal = mergeRefusal(pr);
+  if (refusal) return { message: refusal };
+  const admin = kind === "admin";
+  let what = `Merge #${pr.number} of ${pr.repo}`;
+  if (admin) {
+    if (READY_STATES.includes(pr.mergeState)) return { message: `#${pr.number} is ready to merge: m merges it without admin` };
+    let verdict;
+    try {
+      const { rules, rulesets } = await github.branchRules(pr.repo, pr.base);
+      verdict = bypassVerdict({ canAdmin: pr.canAdmin, rules, rulesets, base: pr.base });
+    } catch (err) {
+      return { message: `Could not read the rules of ${pr.base} in ${pr.repo}: ${err.message}` };
+    }
+    if (!verdict.ok) return { message: `Cannot merge #${pr.number} as admin: ${verdict.reason}` };
+    const past = verdict.past.length ? `${verdict.past.join(", ")} on ${pr.base}` : `the rules of ${pr.base}`;
+    what = `ADMIN MERGE #${pr.number} of ${pr.repo}, past ${past}`;
+  }
+  const choices = mergeChoices(pr, cfg.merge_method);
+  const as = admin ? " as admin" : "";
+  const answers = Object.fromEntries(
+    choices.map((c) => [
+      c.key,
+      { kind: "merge", method: c.method, admin, doing: `Merging (${c.label}${as})`, done: `Merged (${c.label}${as})`, verb: "merge" },
+    ]),
+  );
+  const keys = choices.map((c) => `${c.key} ${c.label}`).join(" · ");
+  return { prompt: `${what}: ${keys} · any other key cancels`, danger: admin, answers };
+}
+
+// Send `action`, an answer of question(), to GitHub. Resolves { ok, message }
+// with the words for the hint line. Never rejects.
+async function perform(action, pr, github) {
+  try {
+    if (action.kind === "approve") await github.approve(pr);
+    else await github.merge(pr, action.method, { admin: action.admin });
+  } catch (err) {
+    return { ok: false, message: err.notSent ? err.message : `Could not ${action.verb} #${pr.number}: ${err.message}` };
+  }
+  return { ok: true, message: `${action.done} #${pr.number}` };
+}
+
+// The screen side of the actions.
+
+// `choices` maps each key that answers to what it does.
+// `danger` shows the question in red.
+function ask(prompt, choices, danger = false) {
+  clearTimeout(ui.flashTimer);
+  ui.flash = "";
+  ui.confirm = { prompt, choices, danger };
+}
+
+// A key that acts on the selected PR: show its question, or why it cannot
+// act. The question of `M` waits for GitHub. If you press another key
+// meanwhile, the question is out of date and does not show.
+async function startAction(kind) {
   const pr = ordered()[ui.selected];
   if (!pr) return;
-  const refusal = mergeRefusal(pr);
-  if (refusal) return flash(refusal);
-  if (READY_STATES.includes(pr.mergeState)) return flash(`#${pr.number} is ready to merge: m merges it without admin`);
-  let verdict;
-  flash(`Checking whether you can bypass the rules of ${pr.base}…`);
-  try {
-    const { rules, rulesets } = await github.branchRules(pr.repo, pr.base);
-    verdict = bypassVerdict({ canAdmin: pr.canAdmin, rules, rulesets, base: pr.base });
-  } catch (err) {
-    return flash(`Could not read the rules of ${pr.base} in ${pr.repo}: ${err.message}`);
-  }
-  if (!verdict.ok) return flash(`Cannot merge #${pr.number} as admin: ${verdict.reason}`);
-  const past = verdict.past.length ? `${verdict.past.join(", ")} on ${pr.base}` : `the rules of ${pr.base}`;
-  const { answers, keys } = methodAnswers(pr, true);
-  ask(`ADMIN MERGE #${pr.number} of ${pr.repo}, past ${past}: ${keys.join(" · ")} · any other key cancels`, answers, true);
+  const input = ui.input;
+  if (kind === "admin") flash(`Checking whether you can bypass the rules of ${pr.base}…`);
+  const q = await question(kind, pr, { cfg: ui.cfg, github });
+  if (ui.input !== input) return;
+  if (q.message) return flash(q.message);
+  const choices = Object.fromEntries(Object.entries(q.answers).map(([key, action]) => [key, () => runAction(action, pr)]));
+  ask(q.prompt, choices, q.danger);
   draw();
 }
 
-function approveSelected() {
-  const pr = ordered()[ui.selected];
-  if (!pr) return;
-  const refusal = approveRefusal(pr);
-  if (refusal) return flash(refusal);
-  ask(`Approve #${pr.number} of ${pr.repo} by @${pr.author}? y approves, any other key cancels`, {
-    y: () => act(pr, { doing: "Approving", done: "Approved", verb: "approve" }, () => github.approve(pr)),
-  });
+async function runAction(action, pr) {
+  flash(`${action.doing} #${pr.number}…`);
+  const { ok, message } = await perform(action, pr, github);
+  flash(message);
+  if (ok) refresh();
 }
 
 // Escape sequences for the keys that the list uses. A mouse report becomes
@@ -1888,6 +1919,8 @@ function helpKey(key) {
 
 function onKey(key, quit) {
   if (key === "\x03") return quit(); // Ctrl-C, also during a question
+  // A key or a click makes a question that is still on its way out of date.
+  if (typeof key === "string" || key.press) ui.input += 1;
   if (ui.confirm) {
     // A mouse release, a motion or the wheel is not an answer.
     if (typeof key === "object" && (!key.press || key.button & 96)) return;
@@ -1928,11 +1961,11 @@ function onKey(key, quit) {
     case "r":
       return refresh();
     case "m":
-      return mergeSelected();
+      return startAction("merge");
     case "M":
-      return adminMergeSelected();
+      return startAction("admin");
     case "a":
-      return approveSelected();
+      return startAction("approve");
     case "h":
     case "?":
       ui.help = true;
@@ -2102,19 +2135,17 @@ if (require.main === module) {
     mergedQuery,
     freshPrs,
     nextExpiry,
-    bypassVerdict,
     rulesPath,
+    question,
+    perform,
     reviewQuery,
     githubCli,
     githubDemo,
     buildLines,
     detailLine,
-    mergeRefusal,
-    mergeChoices,
     inScope,
     scopeLabel,
     helpLines,
-    approveRefusal,
     ciState,
     prMarks,
     toPr,
