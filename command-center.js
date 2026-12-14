@@ -26,7 +26,8 @@
 const { execFile, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const { readFileSync, writeFileSync, mkdirSync } = fs;
-const { homedir } = require("node:os");
+const net = require("node:net");
+const { homedir, tmpdir } = require("node:os");
 const { join } = require("node:path");
 
 const SNAPSHOT_LUA = join(__dirname, "lib", "snapshot.lua");
@@ -83,17 +84,19 @@ function settingsOf(env, args = [], { tty = false } = {}) {
 }
 
 // The settings of this process, and what follows from them: the styles, the
-// GitHub port and the store. useSettings() sets them once, before anything
-// runs.
+// GitHub port, the store and the Rex port. useSettings() sets them once,
+// before anything runs.
 let settings;
 let github;
 let store;
+let rex;
 
 function useSettings(s) {
   settings = s;
   ({ bold, dim, red, yellow, inverse } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
+  rex = rexFor(s, { store, follow: () => ui.cfg.follow, onTab: (id) => onTab(id), onChange: () => draw() });
 }
 
 // ---------------------------------------------------------------------------
@@ -101,13 +104,11 @@ function useSettings(s) {
 //
 // What the list remembers between runs: the scope and the width. Each value
 // is a JSON file of its own in the state folder, as { name: value }.
-// lib/follow.lua reads the width file too.
 // ---------------------------------------------------------------------------
 
 function storeIn(dir) {
   const file = (name) => join(dir, `${name}.json`);
   return {
-    file,
     // The value, or `fallback` when the file is missing or bad.
     recall(name, fallback) {
       try {
@@ -553,6 +554,9 @@ function demoPrs() {
     pr("acme/web-app", 1271, "feat(settings): let teams pick a default region", 26000, { draft: true, mergeable: "CONFLICTING" }),
   ];
 }
+
+// The repository of the tab you are in, in demo mode, where no tab is real.
+const DEMO_TAB_REPOS = ["acme/api-server"];
 
 // ---------------------------------------------------------------------------
 // The GitHub port
@@ -1011,14 +1015,9 @@ function apiSync(method, params) {
   return r.status === 0 ? parseJson(r.stdout) : null;
 }
 
-async function api(method, params) {
-  const r = await run(settings.rex, ["api", "call", method, JSON.stringify(params)], { encoding: "utf8", timeout: 15000, maxBuffer: 16 << 20 });
-  return r.error ? null : parseJson(r.stdout);
-}
-
 // Every session, tab and pane, with the folder and agent of each pane, from
 // lib/snapshot.lua. One `rex do` reads all of it.
-async function snapshot() {
+async function snapshotLua() {
   const r = await run(settings.rex, ["do", SNAPSHOT_LUA], { encoding: "utf8", timeout: 15000, maxBuffer: 64 << 20 });
   if (r.error) return { sessions: [] };
   const line = `${r.stdout}`.trim().split(/\r?\n/).pop();
@@ -1027,14 +1026,14 @@ async function snapshot() {
 
 // All blocks of the layers of a tab.
 function blocksOf(window) {
-  return (window?.layers || []).flatMap((l) => (l.blocks || []).map((b) => b.block_id));
+  return listOf(window?.layers).flatMap((l) => listOf(l.blocks).map((b) => b.block_id));
 }
 
 // The block at the right edge of a tab (the top one, if several touch it).
 // The list goes there, so that it shows as a column beside your work, not
 // between two panes of it. Only the tiled layout counts.
 function rightEdge(window, except) {
-  const tiled = (window?.layers || []).find((l) => l.kind === "tiled");
+  const tiled = listOf(window?.layers).find((l) => l.kind === "tiled");
   const leaves = [];
   const walk = (node) => {
     if (!node) return;
@@ -1062,6 +1061,458 @@ const DEFAULT_RATIO = 0.62;
 function splitRatio(listCols, targetCols) {
   if (!listCols || !targetCols) return DEFAULT_RATIO;
   return Math.max(0.25, Math.min(0.8, 1 - listCols / targetCols));
+}
+
+// ---------------------------------------------------------------------------
+// The bridge connection
+//
+// lib/bridge.lua runs in Rex with `rex do` and talks to the list over a Unix
+// socket that the list listens on. Both send one JSON object per line. The
+// list sends requests: { id, method, params } calls a server method, and
+// { id, block, method, params } calls a method of a block of that flavor. The
+// bridge answers { id, result } or { id, error }, and sends the Rex events as
+// { type, session_id, window_id }. Any process can run a connection: the
+// list keeps one while it runs.
+//
+// `start(sock)` starts a bridge that connects to `sock`, and returns
+// { stop(), exited }: `exited` resolves to { fail } when it ends, where
+// `fail` says why the bridge cannot run at all (no `nc` with `-U`), or is ""
+// for any other end.
+// ---------------------------------------------------------------------------
+
+// How long a request waits for its answer. Rex answers in some milliseconds:
+// a request with no answer must not freeze a click.
+const BRIDGE_TIMEOUT_MS = 3000;
+
+// When the bridge stops (when the Rex server restarts, for example), the
+// connection starts it again after this long.
+const BRIDGE_RESTART_MS = 5000;
+
+// `onChange()` runs when the bridge turns off for good, so the list can say
+// why.
+function bridgeConnection({
+  start,
+  onChange = () => {},
+  timeoutMs = BRIDGE_TIMEOUT_MS,
+  restartMs = BRIDGE_RESTART_MS,
+  timers = globalThis,
+  sock = socketPath(),
+}) {
+  const pending = new Map();
+  const listeners = [];
+  let server = null;
+  let conn = null;
+  let bridge = null;
+  let nextId = 0;
+  let restart = null;
+  let closed = false;
+  // Whether the bridge that runs now has connected.
+  let reached = false;
+  // Why the bridge cannot run, once it said so. "" while it can.
+  let off = "";
+  // Resolves open(): once the first bridge connected, ended, or took too
+  // long. Until then the list cannot tell where it is.
+  let opened = () => {};
+
+  function launch() {
+    restart = null;
+    if (closed) return;
+    const started = start(sock);
+    bridge = started;
+    reached = false;
+    started.exited.then(({ fail = "" } = {}) => {
+      if (bridge !== started) return;
+      bridge = null;
+      opened();
+      conn?.destroy();
+      if (closed) return;
+      // A bridge that connected once can run: whatever ended it can pass.
+      if (fail && !reached) {
+        // Without a usable nc, a new bridge would fail in the same way.
+        off = fail;
+        failPending(fail);
+        return onChange();
+      }
+      restart = timers.setTimeout(launch, restartMs);
+    });
+  }
+
+  const removeSocket = () => {
+    try {
+      fs.unlinkSync(sock);
+    } catch {
+      // Gone already.
+    }
+  };
+
+  function onConnection(socket) {
+    if (!bridge || conn) return socket.destroy();
+    conn = socket;
+    reached = true;
+    opened();
+    // The first line tells the bridge that nc reached the list.
+    socket.write(`${JSON.stringify({ type: "welcome" })}\n`);
+    let buf = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (data) => {
+      buf += data;
+      for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+        const msg = parseJson(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (msg) receive(msg);
+      }
+    });
+    socket.on("error", () => {}); // "close" comes next
+    socket.on("close", () => {
+      if (conn !== socket) return;
+      conn = null;
+      failPending("the bridge stopped");
+      // A bridge without its socket is of no use. Its end starts the next.
+      bridge?.stop();
+    });
+  }
+
+  function failPending(why) {
+    for (const waiting of pending.values()) {
+      timers.clearTimeout(waiting.timer);
+      waiting.reject(new Error(why));
+    }
+    pending.clear();
+  }
+
+  function receive(msg) {
+    const waiting = msg.id !== undefined && pending.get(msg.id);
+    if (waiting) {
+      pending.delete(msg.id);
+      timers.clearTimeout(waiting.timer);
+      if (msg.error !== undefined) waiting.reject(new Error(`${msg.error}`));
+      else waiting.resolve(msg.result ?? null);
+    } else if (msg.type) {
+      for (const fn of listeners) fn(msg);
+    }
+  }
+
+  // Fails at once while no bridge is connected: Rex is not there to ask.
+  function send(request) {
+    return new Promise((resolve, reject) => {
+      if (!conn) return reject(new Error(off || "the bridge is not running"));
+      const id = ++nextId;
+      const timer = timers.setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`no answer from Rex to ${request.method}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      conn.write(`${JSON.stringify({ id, ...request })}\n`);
+    });
+  }
+
+  return {
+    get up() {
+      return !!conn;
+    },
+    get off() {
+      return off;
+    },
+    // Listens on the socket and starts the bridge. Resolves once the bridge
+    // has connected, has ended, or has had a few seconds to connect.
+    open() {
+      return new Promise((resolve) => {
+        let wait = null;
+        opened = () => {
+          timers.clearTimeout(wait);
+          resolve();
+        };
+        // A socket of an old process with the same ID.
+        removeSocket();
+        server = net.createServer(onConnection);
+        server.once("error", (err) => {
+          // No socket, no bridge: the Rex features stay off.
+          off = `cannot listen on ${sock}: ${err.message}`;
+          onChange();
+          opened();
+        });
+        server.listen(sock, () => {
+          // Only you can connect to it.
+          fs.chmodSync(sock, 0o600);
+          process.on("exit", removeSocket);
+          wait = timers.setTimeout(opened, timeoutMs);
+          launch();
+        });
+      });
+    },
+    // Stops the bridge and removes the socket. Synchronous, so that it can
+    // run when the process exits.
+    close() {
+      closed = true;
+      timers.clearTimeout(restart);
+      bridge?.stop();
+      conn?.destroy();
+      server?.close();
+      removeSocket();
+      process.off("exit", removeSocket);
+      failPending("the bridge closed");
+    },
+    call: (method, params = {}) => send({ method, params }),
+    blockCall: (block, method, params = {}) => send({ block, method, params }),
+    subscribe(fn) {
+      listeners.push(fn);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The Rex port
+//
+// Everything the list knows about Rex, behind one interface:
+//
+//   start()             starts the way to Rex; resolves once Rex can be
+//                       asked, or cannot
+//   stop()              stops it
+//   ownSession()        → the session of the list, or ""
+//   showTab(tab)        shows { session_id, window_id }; → whether it did
+//   noteWidth()         remembers the width of the list in the store
+//   snapshot()          → every session, tab and pane (see lib/snapshot.lua)
+//   off                 why the Rex features are off, or ""
+//   tabRepos            in demo mode, the made-up repositories of every tab
+//
+// It also follows you: on a tab switch it moves the list to the right edge
+// of the new tab, at the width you gave it, gives the focus back, and calls
+// `onTab(windowId)`. And it takes you out of a tab where the list is alone.
+//
+// Two adapters: rexPort reaches Rex through a bridge, and noRex answers with
+// no tabs, no following, no width and no session. A Rex call that fails or
+// gets no answer means "nothing happens": the port never throws.
+// ---------------------------------------------------------------------------
+
+const TERMINAL = "com.superlogical.terminal";
+// A burst of layout changes is looked at once, this long after the last one.
+const LEAVE_DEBOUNCE_MS = 200;
+// After the list takes you out of a tab where it is alone, it waits this long
+// before it does that again.
+const LEAVE_COOLDOWN_MS = 1000;
+
+// `bridge` is a bridge connection, or an in-memory bridge in the tests.
+// `follow()` says whether the list follows you now: the config can change
+// while the list runs.
+function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, timers = globalThis, snapshot = snapshotLua }) {
+  const call = (method, params) => bridge.call(method, params);
+  // Rex events are handled one at a time, in order, as a Rex script would.
+  let queue = Promise.resolve();
+  const inTurn = (fn) => (queue = queue.then(fn).catch(() => {}));
+
+  // The session view, the tab of the list and the active tab.
+  async function where(sessionId) {
+    const view = await call("session.view", { session_id: sessionId });
+    const windows = listOf(view?.windows);
+    return {
+      view,
+      windows,
+      mine: windows.find((w) => blocksOf(w).includes(ownPane)),
+      active: windows.find((w) => w.window_id === view?.active_window_id),
+    };
+  }
+
+  // Move the list to the right edge of the tab `target`. Then give the focus
+  // to the pane that had it in that tab: when the list had the focus, the
+  // move takes the focus with the list.
+  async function moveInto(sessionId, mine, target) {
+    const anchor = rightEdge(target, ownPane);
+    if (!anchor) return;
+    const size = await bridge.blockCall(TERMINAL, "size", { session_id: sessionId, block_id: anchor }).catch(() => null);
+    const ratio = splitRatio(Number(store.recall("width", 0)) || 0, size?.columns);
+    await call("session.move_block", {
+      session_id: sessionId,
+      block_id: ownPane,
+      anchor_block_id: anchor,
+      direction: "horizontal",
+      side: "after",
+      ratio: Number(ratio.toFixed(3)),
+    });
+    const back = target.focused_block_id;
+    if (mine.focused_block_id === ownPane && back && back !== ownPane) {
+      await call("session.focus_block", { session_id: sessionId, block_id: back });
+    }
+  }
+
+  // The tabs you were in, most recent last.
+  const visited = [];
+  let pending = null;
+  let leaving = false;
+
+  async function onTabSwitch({ session_id: sessionId, window_id: windowId }) {
+    const at = visited.indexOf(windowId);
+    if (at >= 0) visited.splice(at, 1);
+    visited.push(windowId);
+    try {
+      if (follow()) {
+        const { mine, active } = await where(sessionId);
+        if (mine && active && mine !== active) await moveInto(sessionId, mine, active);
+      }
+    } finally {
+      onTab(windowId);
+    }
+  }
+
+  // When the last of your panes in a tab exits, the list is alone in the
+  // tab, and it keeps the tab open. Without the list, Rex closes the tab. So
+  // the list takes you to the tab you were in before, or else to the tab
+  // beside it. The list follows you, and Rex closes the empty tab. This
+  // happens only when you are in that tab: in other cases, the list follows
+  // you already.
+  async function leaveIfAlone(sessionId) {
+    if (leaving || !follow()) return;
+    const { view, windows, mine } = await where(sessionId);
+    if (!mine || blocksOf(mine).length !== 1 || view.active_window_id !== mine.window_id) return;
+    const at = windows.indexOf(mine);
+    const others = new Set(windows.filter((w) => w !== mine).map((w) => w.window_id));
+    const next = visited.findLast((id) => others.has(id)) || windows[at - 1]?.window_id || windows[at + 1]?.window_id;
+    if (!next) return;
+    leaving = true;
+    timers.setTimeout(() => (leaving = false), LEAVE_COOLDOWN_MS);
+    await call("session.focus_window", { session_id: sessionId, window_id: next });
+  }
+
+  bridge.subscribe((ev) => {
+    if (ev.type === "active_window_changed") return inTurn(() => onTabSwitch(ev));
+    if (ev.type === "session_view_changed" && follow()) {
+      // A burst of changes: look one time, after the burst.
+      timers.clearTimeout(pending);
+      pending = timers.setTimeout(() => inTurn(() => leaveIfAlone(ev.session_id)), LEAVE_DEBOUNCE_MS);
+    }
+  });
+
+  // The block keeps its ID when its tab moves to another session, so ask for
+  // its session each time.
+  async function ownSession() {
+    for (const { session_id: id } of listOf((await call("session.list", {}))?.sessions)) {
+      const { mine } = await where(id);
+      if (mine) return id;
+    }
+    return "";
+  }
+
+  // A tab of the session of the list: move the list into the tab first, and
+  // then show the tab, so you never see the tab without the list. A tab of
+  // another session: ask the Rex app that shows the list to go to it. When
+  // no app shows the list, a tab of another session stays as it is: a
+  // change there can move the view of somebody else.
+  async function showTab(tab) {
+    const own = await ownSession();
+    if (!own) return false;
+    if (tab.session_id === own) {
+      const { windows, mine } = await where(own);
+      const target = windows.find((w) => w.window_id === tab.window_id);
+      if (!target) return false;
+      if (follow() && mine && mine !== target) await moveInto(own, mine, target);
+      // The move can make the tab active already. This makes sure of it.
+      await call("session.focus_window", { session_id: own, window_id: tab.window_id });
+      return true;
+    }
+    const app = listOf((await call("client.list", {}))?.clients).find(
+      (c) => c.info?.kind === "app" && c.connection_state !== "lost" && listOf(c.session_ids).includes(own),
+    );
+    if (!app) return false;
+    // Like `rex -C APP do session.select`: it needs Remote Control in the app.
+    await call("client.perform", {
+      client_id: app.client_id,
+      action: "session.select",
+      args: { session_id: tab.session_id, window_id: tab.window_id },
+    });
+    return true;
+  }
+
+  // The width of the list when it shares its tab, and its tab is not zoomed.
+  // A list alone in a tab, or zoomed, is as wide as the tab, and that is not
+  // the width you want. Only a list that a Rex app shows has a real width: a
+  // terminal that no app shows has 80 columns.
+  async function noteWidth() {
+    const own = await ownSession();
+    if (!own) return;
+    const { mine } = await where(own);
+    if (!mine || blocksOf(mine).length < 2 || mine.zoomed_block_id) return;
+    const size = await bridge.blockCall(TERMINAL, "size", { session_id: own, block_id: ownPane });
+    if (size?.columns && listOf(size.desired).length) store.remember("width", size.columns);
+  }
+
+  // Each answer of the port: what it gives when Rex fails it.
+  const safely = (fn, fallback) => (...args) => fn(...args).catch(() => fallback);
+  const none = noRex();
+  return {
+    start: () => bridge.open(),
+    stop: () => bridge.close(),
+    get off() {
+      return bridge.off;
+    },
+    ownSession: safely(ownSession, ""),
+    showTab: safely(showTab, false),
+    noteWidth: safely(noteWidth, undefined),
+    // Without a bridge, the list is as it is outside Rex.
+    snapshot: () => (bridge.off ? none.snapshot() : snapshot()),
+  };
+}
+
+// No-Rex: what answers for the Rex port in demo mode, outside Rex, and when
+// the bridge cannot run. `tabRepos` are the repositories that every tab
+// works on: demo's made-up one.
+function noRex({ tabRepos } = {}) {
+  return {
+    start: async () => {},
+    stop() {},
+    off: "",
+    tabRepos,
+    ownSession: async () => "",
+    showTab: async () => false,
+    noteWidth: async () => {},
+    snapshot: async () => ({ sessions: [] }),
+  };
+}
+
+// The Rex port of a process with settings `s`: no-Rex in demo mode, which
+// must not touch your tabs, and outside a Rex pane; else the port through a
+// bridge in the session of the list. `onChange()` runs when the Rex features
+// turn off.
+function rexFor(s, { store, follow, onTab, onChange, start = startBridge(s) }) {
+  if (s.demo) return noRex({ tabRepos: DEMO_TAB_REPOS });
+  if (!s.ownPane) return noRex();
+  return rexPort({ bridge: bridgeConnection({ start, onChange }), ownPane: s.ownPane, store, follow, onTab });
+}
+
+// A list from Rex. Lua has one kind of table, so an empty list comes through
+// the bridge as {}.
+function listOf(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+const BRIDGE_LUA = join(__dirname, "lib", "bridge.lua");
+
+// A `start` for a bridge connection: runs lib/bridge.lua with `rex do`, in
+// the session of the pane `s.ownPane` when there is one. The bridge prints
+// { fail } on its way out when it cannot run nc.
+function startBridge(s) {
+  return (sock) => {
+    const session = s.ownPane ? ["-s", s.ownPane] : [];
+    const child = spawn(s.rex, ["do", ...session, BRIDGE_LUA, `sock=${sock}`], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.setEncoding("utf8");
+    // Only the last lines matter.
+    child.stdout.on("data", (data) => (out = (out + data).slice(-4096)));
+    const exited = new Promise((resolve) => {
+      child.on("error", () => resolve({ fail: "" })); // no rex: try again later
+      child.on("close", () => {
+        const fail = out.split("\n").map(parseJson).findLast((m) => m?.fail)?.fail;
+        resolve({ fail: fail || "" });
+      });
+    });
+    return { stop: () => child.kill(), exited };
+  };
+}
+
+// A socket path of this process in the OS temp folder: macOS allows only
+// 104 characters in a socket path, and a home folder can be deep.
+let sockets = 0;
+function socketPath() {
+  sockets += 1;
+  return join(tmpdir(), `command-center-${process.pid}-${sockets}.sock`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,13 +1680,10 @@ function worksOn({ branches, repos }, pr) {
   return repos.some((r) => wanted.includes(r));
 }
 
-// The session of the list. A block keeps its ID when its tab moves to another
-// session, so ask again each time.
-function ownSession(snap) {
-  for (const s of snap?.sessions || []) {
-    for (const w of s.windows || []) if ((w.blocks || []).some((b) => b.block_id === settings.ownPane)) return s;
-  }
-  return null;
+// The session of the list in `snap`, as the Rex port finds it, or null.
+async function ownSessionIn(snap) {
+  const id = await rex.ownSession();
+  return (snap.sessions || []).find((s) => s.session_id === id) || null;
 }
 
 // The tab that works on `pr`, as { session_id, window_id }, or null when no
@@ -1245,8 +1693,8 @@ function ownSession(snap) {
 // tab where only a shell has it. Then the first tab wins.
 async function tabFor(pr) {
   if (!pr?.branch) return null;
-  const snap = await snapshot();
-  const mine = ownSession(snap);
+  const snap = await rex.snapshot();
+  const mine = await ownSessionIn(snap);
   const matches = (await withCheckouts(panesOf(snap))).filter((l) => worksOn(l, pr)).map((l) => l.pane);
   if (mine && matches.some((p) => p.window_id === mine.active_window_id)) return null;
   const rank = (p) => (p.session_id === mine?.session_id ? 0 : 2) + (p.agent ? 0 : 1);
@@ -1259,8 +1707,8 @@ async function tabFor(pr) {
 // when you went there with a click. Otherwise the PR of the focused pane
 // comes first, then the PR of an agent, then the PR of any pane.
 async function prOfTab(windowId) {
-  const snap = await snapshot();
-  const id = windowId || ownSession(snap)?.active_window_id;
+  const snap = await rex.snapshot();
+  const id = windowId || (await ownSessionIn(snap))?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
   const prs = ordered();
   const selected = prs[ui.selected];
@@ -1279,7 +1727,6 @@ async function prOfTab(windowId) {
 let tabSync = 0;
 
 async function selectTabPr(windowId) {
-  if (settings.demo || !settings.ownPane) return;
   const sync = ++tabSync;
   const before = ui.selectedUrl;
   const pr = await prOfTab(windowId);
@@ -1290,128 +1737,24 @@ async function selectTabPr(windowId) {
   draw();
 }
 
-// Show a tab. A tab of the session of the list: lib/follow.lua moves the
-// list into the tab first, and then shows the tab, so you never see the tab
-// without the list. A tab of another session: ask the Rex app that shows the
-// list to go to it. When no app shows the list, a tab of another session
-// stays as it is: a change there can move the view of somebody else.
-async function showTab(tab, sessionId) {
-  if (tab.session_id === sessionId) {
-    return run(settings.rex, followArgs([`tab=${tab.window_id}`]), { encoding: "utf8", timeout: 15000 });
-  }
-  const list = await run(settings.rex, ["client", "ls", "--json"], { encoding: "utf8", timeout: 10000 });
-  const clients = parseJson(list.stdout)?.clients || [];
-  const app = clients.find(
-    (c) => c.info?.kind === "app" && c.connection_state !== "lost" && (c.session_ids || []).includes(sessionId),
-  );
-  if (!app) return null;
-  return run(settings.rex, ["-C", app.client_id, "do", "session.select", `session_id=${tab.session_id}`, `window_id=${tab.window_id}`], {
-    encoding: "utf8",
-    timeout: 10000,
-  });
-}
-
 // Go to the tab that works on `pr`, if a tab does. The lookup takes some git
 // calls, and only the latest one acts. So when you click down the list, you
 // go to the tab of the PR where you stopped.
 let tabLookup = 0;
 
 async function goToTab(pr) {
-  if (settings.demo || !settings.ownPane) return; // made-up PRs have no tab
   const lookup = ++tabLookup;
   const tab = await tabFor(pr);
   if (!tab || lookup !== tabLookup) return;
-  const session = await ownBlockSession();
-  if (session) await showTab(tab, session);
+  await rex.showTab(tab);
 }
 
-async function ownBlockSession() {
-  const r = await run(settings.rex, ["block", "inspect", settings.ownPane, "-s", settings.ownPane, "--json"], { encoding: "utf8", timeout: 10000 });
-  return parseJson(r.stdout)?.session_id || "";
-}
-
-// ---------------------------------------------------------------------------
-// Following
-//
-// A Rex pane is in one tab, and no pane shows in all tabs. So the list
-// follows you: when you go to another tab of its session, it moves to the
-// right edge of that tab, at the width that it had. lib/follow.lua does the
-// moves. It stays connected to the Rex server, so a move comes some
-// milliseconds after the switch. The program of the list keeps running
-// during the move, so nothing loads again.
-// ---------------------------------------------------------------------------
-
-const FOLLOW_LUA = join(__dirname, "lib", "follow.lua");
-const RESTART_MS = 5000;
-let follower = null;
-
-function followArgs(extra = []) {
-  return [
-    "do",
-    "-s",
-    settings.ownPane,
-    FOLLOW_LUA,
-    `block=${settings.ownPane}`,
-    `width_file=${store.file("width")}`,
-    `follow=${ui.cfg.follow}`,
-    ...extra,
-  ];
-}
-
-// Run lib/follow.lua while the list runs. For each tab switch, it prints a
-// line, and the list selects the PR of the new tab. When the script stops
-// (when the Rex server restarts, for example), the list starts it again.
-function watchTabs() {
-  if (!settings.ownPane || settings.demo) return;
-  const child = spawn(settings.rex, followArgs(), { stdio: ["ignore", "pipe", "ignore"] });
-  follower = { child, follow: ui.cfg.follow };
-  let buffer = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (data) => {
-    buffer += data;
-    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-      const msg = parseJson(buffer.slice(0, nl));
-      buffer = buffer.slice(nl + 1);
-      if (msg?.type === "tab" && msg.window_id) onTab(msg.window_id);
-    }
-  });
-  child.on("error", () => {}); // "close" comes next
-  child.on("close", () => {
-    if (follower?.child !== child) return; // a new script replaced it
-    follower = null;
-    setTimeout(watchTabs, RESTART_MS);
-  });
-}
-
-// When `follow` changes in the configuration file, start lib/follow.lua
-// again with the new value.
-function syncFollower() {
-  if (!follower || follower.follow === ui.cfg.follow) return;
-  const old = follower.child;
-  follower = null;
-  old.kill();
-  watchTabs();
-}
-
-// The width of the list when it shares its tab, and its tab is not zoomed. A
-// list alone in a tab, or zoomed, is as wide as the tab, and that is not the
-// width you want. Only a list that a Rex app shows has a real width: a
-// terminal that no app shows has 80 columns.
+// Note the width of the list in the store, when the resizes stop.
 let widthTimer = null;
 
 function noteWidth() {
   clearTimeout(widthTimer);
-  widthTimer = setTimeout(async () => {
-    if (settings.demo || !settings.ownPane) return;
-    const sessionId = await ownBlockSession();
-    const view = sessionId && (await api("session.view", { session_id: sessionId }));
-    const mine = (view?.windows || []).find((w) => blocksOf(w).includes(settings.ownPane));
-    if (!mine || blocksOf(mine).length < 2 || mine.zoomed_block_id) return;
-    const own = settings.ownPane;
-    const r = await run(settings.rex, ["block", "call", "-s", own, "-b", own, "size", "{}"], { encoding: "utf8", timeout: 10000 });
-    const size = parseJson(r.stdout);
-    if (size?.columns && (size.desired || []).length) store.remember("width", size.columns);
-  }, 500);
+  widthTimer = setTimeout(() => rex.noteWidth(), 500);
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,6 +1797,9 @@ const ui = {
   // Lays the list out again when the next merged PR leaves it.
   expiryTimer: null,
 };
+
+// Resolves once the Rex port can tell where the list is: see runPane().
+let rexReady = Promise.resolve();
 
 // The PRs in the order of the list, which is the order of the selection.
 function ordered() {
@@ -1529,8 +1875,7 @@ async function refresh() {
   relayout();
   draw();
   // The list starts on the PR of the tab you are in.
-  if (first && ui.loaded) selectTabPr();
-  syncFollower();
+  if (first && ui.loaded) rexReady.then(() => selectTabPr());
   if (ui.refreshAgain) return refresh();
   ui.refreshTimer = setTimeout(refresh, ui.cfg.refresh_seconds * 1000);
 }
@@ -1551,6 +1896,11 @@ function header(w) {
   } else if (ui.error) {
     status = `⚠ ${ui.error}`;
     paint = red;
+  } else if (rex.off) {
+    // The list works without the bridge, but does not follow you or find
+    // the tab of a PR. Say so, and why.
+    status = `⚠ Rex features off: ${rex.off}`;
+    paint = yellow;
   } else if (ui.fetchedAt) {
     status = `updated ${clock(ui.fetchedAt)}`;
   }
@@ -1753,10 +2103,9 @@ function scopeLabel(scope, repos) {
 // tab you are in), in lower case, those of the focused pane first. [] when
 // no pane of the tab is in a git checkout.
 async function reposOfTab(windowId) {
-  if (settings.demo) return ["acme/api-server"];
-  if (!settings.ownPane) return [];
-  const snap = await snapshot();
-  const id = windowId || ownSession(snap)?.active_window_id;
+  if (rex.tabRepos) return rex.tabRepos;
+  const snap = await rex.snapshot();
+  const id = windowId || (await ownSessionIn(snap))?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
   looks.sort((a, b) => Number(b.pane.focused) - Number(a.pane.focused));
   return [...new Set(looks.flatMap((l) => l.repos))];
@@ -2184,10 +2533,12 @@ function runPane() {
   setInterval(draw, 30000).unref();
 
   ui.scope = store.recall("scope", "all") === "repo" ? "repo" : "all";
+  // Following, and the PR of the tab you go to, come through the Rex port.
+  // The list knows which tab it is in once the bridge runs.
+  rexReady = rex.start();
+  process.on("exit", () => rex.stop());
   refresh();
-  if (ui.scope === "repo") syncTabRepos();
-  watchTabs();
-  process.on("exit", () => follower?.child.kill());
+  if (ui.scope === "repo") rexReady.then(() => syncTabRepos());
   noteWidth();
 }
 
@@ -2324,6 +2675,10 @@ if (require.main === module) {
     rightEdge,
     splitRatio,
     blocksOf,
+    bridgeConnection,
+    rexPort,
+    noRex,
+    rexFor,
     panesOf,
     fit,
     wrap,
