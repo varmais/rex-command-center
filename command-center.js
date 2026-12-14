@@ -652,6 +652,43 @@ function fit(str, max) {
   return `${out.trimEnd()}…`;
 }
 
+// `text` in lines of at most `w` cells, and at most `max` lines. A line
+// breaks between the parts that `sep` separates, and the separator does not
+// start or end a line. A part longer than a line breaks at its spaces, and a
+// word longer than a line anywhere. When text is left over, the last line
+// ends with "…".
+function wrap(text, w, max, sep = " ") {
+  if (w <= 0 || max <= 0) return [];
+  const lines = [];
+  let line = "";
+  for (const part of String(text).split(sep)) {
+    const joined = line ? `${line}${sep}${part}` : part;
+    if (width(joined) <= w) {
+      line = joined;
+      continue;
+    }
+    if (line) lines.push(line);
+    line = part;
+    if (width(part) <= w) continue;
+    const pieces = sep === " " ? splitCells(part, w) : wrap(part, w, Infinity, " ");
+    lines.push(...pieces.slice(0, -1));
+    line = pieces[pieces.length - 1];
+  }
+  lines.push(line);
+  if (lines.length <= max) return lines;
+  return [...lines.slice(0, max - 1), fit(lines.slice(max - 1).join(sep), w)];
+}
+
+// `word` in pieces of at most `w` cells.
+function splitCells(word, w) {
+  const pieces = [""];
+  for (const ch of word) {
+    if (width(pieces[pieces.length - 1]) + charWidth(ch) > w) pieces.push("");
+    pieces[pieces.length - 1] += ch;
+  }
+  return pieces;
+}
+
 function pad(str, cells) {
   return str + " ".repeat(Math.max(0, cells - width(str)));
 }
@@ -1570,23 +1607,50 @@ function helpLines(w) {
 // The screen row (from 1, as mouse reports count) of the first list line:
 // below the header and the blank line under it.
 const BODY_ROW = 3;
-// The lines that are not the list: the header, the blank line under it, the
-// line about the selected PR, and the hint.
-const CHROME_ROWS = 4;
+// The most lines that the details of the selected PR, and a question or a
+// message, take under the list. Each takes only the lines it needs; the
+// hint is always one line.
+const DETAIL_LINES = 2;
+const MESSAGE_LINES = 3;
+
+// One cell less than the full width: a line that fills the last column
+// wraps in a terminal that gives an emoji another width than this script.
+function screenWidth() {
+  return Math.max(10, (process.stdout.columns || 80) - 1);
+}
+
+// The lines under the list, styled: the details of the selected PR, then
+// the question, the message or the hint.
+function footer(w) {
+  const room = w - 1;
+  const detail = detailLine(ui.lines.length ? ordered()[ui.selected] : null);
+  const lines = wrap(detail, room, DETAIL_LINES, " · ").map((l) => ` ${dim(l)}`);
+  if (ui.confirm) {
+    const paint = ui.confirm.danger ? red : yellow;
+    lines.push(...wrap(ui.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));
+  } else if (ui.flash) {
+    lines.push(...wrap(ui.flash, room, MESSAGE_LINES).map((l) => ` ${dim(l)}`));
+  } else {
+    lines.push(` ${dim(fit(hint(), room))}`);
+  }
+  return lines;
+}
+
+// How many rows the list has now: the screen without the header, the blank
+// line under it and the footer. At least one.
+function listHeight(footerLines = footer(screenWidth()).length) {
+  return Math.max(1, (process.stdout.rows || 24) - 2 - footerLines);
+}
 
 function draw() {
   if (!process.stdout.isTTY) return;
-  // One cell less than the full width: a line that fills the last column
-  // wraps in a terminal that gives an emoji another width than this script.
-  const w = Math.max(10, (process.stdout.columns || 80) - 1);
-  const rows = Math.max(CHROME_ROWS + 1, process.stdout.rows || 24);
-  const height = rows - CHROME_ROWS;
+  const w = screenWidth();
+  const bottom = footer(w);
+  const height = listHeight(bottom.length);
   const lines = [header(w), "", ...body(w, height)]; // the list starts on BODY_ROW
-  while (lines.length < rows - 2) lines.push("");
-  lines.length = rows - 2;
-  lines.push(` ${dim(fit(detailLine(ui.lines.length ? ordered()[ui.selected] : null), w - 1))}`);
-  if (ui.confirm) lines.push(` ${(ui.confirm.danger ? red : yellow)(fit(ui.confirm.prompt, w - 1))}`);
-  else lines.push(` ${dim(fit(ui.flash || hint(), w - 1))}`);
+  while (lines.length < height + 2) lines.push("");
+  lines.length = height + 2;
+  lines.push(...bottom);
   process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\r\n")}\x1b[J`);
 }
 
@@ -1807,6 +1871,9 @@ async function question(kind, pr, { cfg, github }) {
   if (refusal) return { message: refusal };
   const admin = kind === "admin";
   let what = `Merge #${pr.number} of ${pr.repo}`;
+  // What an admin merge goes past comes after the keys, so that a narrow
+  // pane cuts the explanation, not the keys.
+  let after = "";
   if (admin) {
     if (READY_STATES.includes(pr.mergeState)) return { message: `#${pr.number} is ready to merge: m merges it without admin` };
     let verdict;
@@ -1818,7 +1885,8 @@ async function question(kind, pr, { cfg, github }) {
     }
     if (!verdict.ok) return { message: `Cannot merge #${pr.number} as admin: ${verdict.reason}` };
     const past = verdict.past.length ? `${verdict.past.join(", ")} on ${pr.base}` : `the rules of ${pr.base}`;
-    what = `ADMIN MERGE #${pr.number} of ${pr.repo}, past ${past}`;
+    what = `ADMIN MERGE #${pr.number} of ${pr.repo}`;
+    after = ` · goes past ${past}`;
   }
   const choices = mergeChoices(pr, cfg.merge_method);
   const as = admin ? " as admin" : "";
@@ -1829,7 +1897,7 @@ async function question(kind, pr, { cfg, github }) {
     ]),
   );
   const keys = choices.map((c) => `${c.key} ${c.label}`).join(" · ");
-  return { prompt: `${what}: ${keys} · any other key cancels`, danger: admin, answers };
+  return { prompt: `${what}: ${keys} · any other key cancels${after}`, danger: admin, answers };
 }
 
 // Send `action`, an answer of question(), to GitHub. Resolves { ok, message }
@@ -1952,6 +2020,8 @@ function onMouse({ button, row, press }) {
   if (!press || button & 32) return; // 32: motion
   if (button & 64) return select(ui.selected + ((button & 3) === 0 ? -1 : 1)); // 64: wheel
   if ((button & 3) !== 0 || row < BODY_ROW) return; // 0: left button
+  // A click under the list, on the details or the hint, selects nothing.
+  if (row >= BODY_ROW + listHeight()) return;
   const line = ui.lines[ui.scroll + row - BODY_ROW];
   if (line?.kind !== "pr") return;
   select(line.index);
@@ -1967,7 +2037,7 @@ function onMouse({ button, row, press }) {
 // it, and any other key or a click closes it. So `q` and Esc close the help,
 // not the list.
 function helpKey(key) {
-  const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
+  const page = Math.max(1, listHeight() - 1);
   const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
   if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
   const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
@@ -1994,7 +2064,7 @@ function onKey(key, quit) {
   }
   if (ui.help) return helpKey(key);
   if (typeof key === "object") return onMouse(key);
-  const page = Math.max(1, (process.stdout.rows || 24) - CHROME_ROWS - 1);
+  const page = Math.max(1, listHeight() - 1);
   switch (key) {
     case "q":
     case "esc":
@@ -2214,6 +2284,7 @@ if (require.main === module) {
     blocksOf,
     panesOf,
     fit,
+    wrap,
     width,
     keys,
   };
