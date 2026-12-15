@@ -2290,6 +2290,9 @@ function noteWidth() {
 //                        0 for none. It says how old the data is, in the
 //                        header and to refreshIfStale(). Without it, the
 //                        view's last load (loadOf)
+//   error(s)             optional: why the last load of the data that it
+//                        shows failed, "" when it did not. Without it, the
+//                        error of the view's last load (loadOf)
 //   ready(s)             after its first load that worked
 //   tab(s, windowId)     you went to another tab, while it is on screen
 //   layout(s, now)       { items, lines, selected, selectedUrl,
@@ -2328,6 +2331,9 @@ const ui = {
   // The issues view's filters of each set of tab repositories, by their
   // JSON: see issueFilter(). Kept while the list runs, not saved.
   issueFilters: {},
+  // Why the last load of the issues of each set of tab repositories failed,
+  // by their JSON, while it did not load since: see issueView.error().
+  issueErrors: {},
   // A text field on the bottom line that takes every key, while it is open:
   // see openField().
   field: null,
@@ -2501,7 +2507,16 @@ const issueView = {
     if (!repos) return;
     loadOf(s, issueView).asked = false;
     if (!repos.length) return;
-    const groups = await github.issues(repos);
+    const key = JSON.stringify(repos);
+    s.issueErrors ??= {};
+    let groups;
+    try {
+      groups = await github.issues(repos);
+    } catch (err) {
+      s.issueErrors[key] = err.message;
+      throw err;
+    }
+    delete s.issueErrors[key];
     const fetchedAt = nowOf(s);
     s.issueCache ??= {};
     for (const repo of repos) s.issueCache[repo] = { group: groups.find((g) => g.asked === repo) || null, fetchedAt };
@@ -2512,6 +2527,12 @@ const issueView = {
     const repos = knownRepos(s);
     if (!repos?.length || !tabIssues(s)) return 0;
     return Math.min(...repos.map((repo) => s.issueCache[repo].fetchedAt));
+  },
+  // Each set of tab repositories has its own: a tab shows no error of
+  // another tab's load. None while the repositories are not known.
+  error(s) {
+    const repos = knownRepos(s);
+    return (repos && s.issueErrors?.[JSON.stringify(repos)]) || "";
   },
   ready() {},
   tab: (s, windowId) => issuesOfTab(s, windowId),
@@ -2533,7 +2554,8 @@ const issueView = {
   empty(s, w) {
     if (!knownRepos(s)) return [`  ${dim("Finding the repo of this tab…")}`];
     if (!s.tabRepos.length) return [`  No repo in this tab · ${dim("i back to PRs")}`];
-    const { loading, error } = loadOf(s, issueView);
+    const { loading } = loadOf(s, issueView);
+    const error = issueView.error(s);
     const groups = tabIssues(s);
     if (!groups) {
       if (loading || !error) return [`  ${dim("Loading issues…")}`];
@@ -2786,14 +2808,15 @@ function header(w, s = ui) {
   const { title, count, note } = s.view.header(s);
   const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
   const load = loadOf(s);
+  const error = s.view.error ? s.view.error(s) : load.error;
   const fetchedAt = fetchedAtOf(s);
   let status = "";
   let paint = dim;
   if (load.loading) {
     status = "refreshing…";
     paint = yellow;
-  } else if (load.error) {
-    status = `⚠ ${load.error}`;
+  } else if (error) {
+    status = `⚠ ${error}`;
     paint = red;
   } else if (rex.off) {
     // The list works without the bridge, but does not follow you or find

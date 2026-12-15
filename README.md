@@ -477,7 +477,8 @@ shows without a new list. The file is `rex/command-center.toml` in
   you go to while one runs loads after it, and when you walk through tabs
   fast, only the last one loads.
 - **Offline or logged out.** The list keeps the last PRs and issues that it
-  got, and shows the error in its header.
+  got, and shows the error in its header. An error loading issues shows only
+  on the tabs whose issues failed to load.
 - **The snapshot.** To find the tab of a PR, the list reads each session,
   tab and pane through the bridge, with the folder, the program, the title
   and the width of each terminal. The agent of a pane comes from its Program

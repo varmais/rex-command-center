@@ -1229,7 +1229,7 @@ test("the issues view says why it has no issues to show", () => {
   assert.deepEqual(empty(issuePane({ tabRepos: null })), ["  Finding the repo of this tab…"]);
   assert.deepEqual(empty(issuePane({ tabRepos: [] })), ["  No repo in this tab · i back to PRs"]);
   assert.deepEqual(empty(issuePane()), ["  Loading issues…"]);
-  assert.deepEqual(empty(issuePane({ loads: { issues: { loaded: false, loading: false, error: "gh timed out" } } })), ["  gh timed out", "  r to retry"]);
+  assert.deepEqual(empty(issuePane({ issueErrors: { [JSON.stringify(["me/api", "acme/api"])]: "gh timed out" } })), ["  gh timed out", "  r to retry"]);
   assert.deepEqual(empty(loaded(issuePane())), ["  No issues on GitHub for me/api +1", "  issues are turned off, or the repo is not on GitHub"]);
   assert.deepEqual(empty(loaded(issuePane({ issueGroups: [group("acme/api", [])] }))), ["  No open issues in acme/api"]);
 });
@@ -1599,6 +1599,46 @@ test("r loads the issues however fresh they are, and when it fails the cached is
   assert.equal(gh.held.length, 2);
   assert.deepEqual(numbers(s.items), [2, 1]);
   assert.match(cc.header(60, s), /⚠ error connecting/);
+});
+
+test("a failed load's error shows only on its tab: another tab with fresh issues has none, and back on the tab it stays over its issues", async (t) => {
+  const gh = heldGithub();
+  const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  const moved = go("w2");
+  await gh.answer(1, answered(["acme/web"], [7]));
+  await moved;
+  await go("w1");
+  const again = cc.onKey("r", () => assert.fail("quit"), s);
+  await gh.fail(2, "error connecting to api.github.com");
+  await again;
+  assert.match(cc.header(60, s), /⚠ error connecting/);
+  await go("w2");
+  assert.equal(gh.held.length, 3, "fresh: no call");
+  assert.deepEqual(numbers(s.items), [7]);
+  assert.doesNotMatch(cc.header(60, s), /⚠/, "not the error of w1");
+  assert.match(cc.header(60, s), /updated \d\d:\d\d$/);
+  await go("w1");
+  assert.equal(gh.held.length, 3, "fresh: no call");
+  assert.deepEqual(numbers(s.items), [2, 1], "the cached issues stay");
+  assert.match(cc.header(60, s), /⚠ error connecting/);
+});
+
+test("a tab whose first load failed shows its error in place of the issues only while you are on it", async (t) => {
+  const gh = heldGithub();
+  const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  const moved = go("w2");
+  await gh.fail(1, "error connecting to api.github.com");
+  await moved;
+  assert.deepEqual(cc.body(60, 10, s), ["  error connecting to api.github.com", "  r to retry"]);
+  await go("w1");
+  assert.deepEqual(numbers(s.items), [2, 1]);
+  assert.doesNotMatch(cc.header(60, s), /⚠/);
 });
 
 test("a fast walk through tabs ends on the last tab's issues, and the load of an earlier tab never shows", async (t) => {
