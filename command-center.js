@@ -2201,16 +2201,17 @@ async function tabFor(pr) {
   return best ? { session_id: best.session_id, window_id: best.window_id } : null;
 }
 
-// The PR that the tab `windowId` works on (without an ID, the tab you are
-// in), or null. The selected PR stays when the tab works on it, as it does
-// when you went there with a click. Otherwise the PR of the focused pane
-// comes first, then the PR of an agent, then the PR of any pane.
-async function prOfTab(windowId) {
+// The PR of the list in pane state `s` that the tab `windowId` works on
+// (without an ID, the tab you are in), or null. The selected PR stays when
+// the tab works on it, as it does when you went there with a click.
+// Otherwise the PR of the focused pane comes first, then the PR of an agent,
+// then the PR of any pane.
+async function prOfTab(windowId, s = ui) {
   const snap = await rex.snapshot();
   const id = windowId || (await ownSessionIn(snap))?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
-  const prs = ui.items;
-  const selected = prs[ui.selected];
+  const prs = s.items;
+  const selected = prs[s.selected];
   if (looks.some((l) => worksOn(l, selected))) return selected;
   const rank = (l) => (l.pane.focused ? 0 : l.pane.agent ? 1 : 2);
   for (const l of looks.sort((a, b) => rank(a) - rank(b))) {
@@ -2225,14 +2226,14 @@ async function prOfTab(windowId) {
 // the lookup.
 let tabSync = 0;
 
-async function selectTabPr(windowId) {
+async function selectTabPr(windowId, s = ui) {
   const sync = ++tabSync;
-  const before = ui.selectedUrl;
-  const pr = await prOfTab(windowId);
-  if (!pr || sync !== tabSync || ui.selectedUrl !== before) return;
+  const before = s.selectedUrl;
+  const pr = await prOfTab(windowId, s);
+  if (!pr || sync !== tabSync || s.selectedUrl !== before) return;
   // By URL: a refresh during the lookup gives new PR objects, and a PR the
   // list no longer shows leaves the selection where it is.
-  selectUrl(pr.url);
+  selectUrl(pr.url, s);
   draw();
 }
 
@@ -2290,6 +2291,9 @@ function noteWidth() {
 //                        0 for none. It says how old the data is, in the
 //                        header and to refreshIfStale(). Without it, the
 //                        view's last load (loadOf)
+//   error(s)             optional: why the last load of the data that it
+//                        shows failed, "" when it did not. Without it, the
+//                        error of the view's last load (loadOf)
 //   ready(s)             after its first load that worked
 //   tab(s, windowId)     you went to another tab, while it is on screen
 //   layout(s, now)       { items, lines, selected, selectedUrl,
@@ -2328,6 +2332,9 @@ const ui = {
   // The issues view's filters of each set of tab repositories, by their
   // JSON: see issueFilter(). Kept while the list runs, not saved.
   issueFilters: {},
+  // Why the last load of the issues of each set of tab repositories failed,
+  // by their JSON, while it did not load since: see issueView.error().
+  issueErrors: {},
   // A text field on the bottom line that takes every key, while it is open:
   // see openField().
   field: null,
@@ -2410,14 +2417,15 @@ const prView = {
     ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
   },
   // The list starts on the PR of the tab you are in.
-  ready() {
-    rexReady.then(() => selectTabPr());
+  ready(s) {
+    rexReady.then(() => selectTabPr(undefined, s));
   },
   // In "repo" scope, show the PRs of the new tab first, then select the PR
-  // of the tab.
+  // of the tab. Nothing when you went to another tab meanwhile: the lookup
+  // of that tab selects its PR.
   async tab(s, windowId) {
-    if (s.scope === "repo") await syncTabRepos(windowId);
-    selectTabPr(windowId);
+    if (s.scope === "repo" && !(await syncTabRepos(windowId, s))) return;
+    return selectTabPr(windowId, s);
   },
   layout(s, now) {
     const v = listView(s.prs, { cfg: s.cfg, scope: s.scope, tabRepos: s.tabRepos, now, selectedUrl: s.selectedUrl, selected: s.selected });
@@ -2493,11 +2501,23 @@ const issueView = {
   show: (s) => rexReady.then(() => issuesOfTab(s)),
   // Load the issues of the tab's repositories into the cache, each with the
   // time it was fetched. Nothing while they are not known: the repositories
-  // in tabRepos may be the last tab's.
+  // in tabRepos may be the last tab's. An `r` then stays asked, and the
+  // lookup loads them when it ends (see issuesOfTab).
   async load(s) {
     const repos = knownRepos(s);
-    if (!repos?.length) return;
-    const groups = await github.issues(repos);
+    if (!repos) return;
+    loadOf(s, issueView).asked = false;
+    if (!repos.length) return;
+    const key = JSON.stringify(repos);
+    s.issueErrors ??= {};
+    let groups;
+    try {
+      groups = await github.issues(repos);
+    } catch (err) {
+      s.issueErrors[key] = err.message;
+      throw err;
+    }
+    delete s.issueErrors[key];
     const fetchedAt = nowOf(s);
     s.issueCache ??= {};
     for (const repo of repos) s.issueCache[repo] = { group: groups.find((g) => g.asked === repo) || null, fetchedAt };
@@ -2508,6 +2528,12 @@ const issueView = {
     const repos = knownRepos(s);
     if (!repos?.length || !tabIssues(s)) return 0;
     return Math.min(...repos.map((repo) => s.issueCache[repo].fetchedAt));
+  },
+  // Each set of tab repositories has its own: a tab shows no error of
+  // another tab's load. None while the repositories are not known.
+  error(s) {
+    const repos = knownRepos(s);
+    return (repos && s.issueErrors?.[JSON.stringify(repos)]) || "";
   },
   ready() {},
   tab: (s, windowId) => issuesOfTab(s, windowId),
@@ -2529,7 +2555,8 @@ const issueView = {
   empty(s, w) {
     if (!knownRepos(s)) return [`  ${dim("Finding the repo of this tab…")}`];
     if (!s.tabRepos.length) return [`  No repo in this tab · ${dim("i back to PRs")}`];
-    const { loading, error } = loadOf(s, issueView);
+    const { loading } = loadOf(s, issueView);
+    const error = issueView.error(s);
     const groups = tabIssues(s);
     if (!groups) {
       if (loading || !error) return [`  ${dim("Loading issues…")}`];
@@ -2629,11 +2656,13 @@ function reposLabel(repos) {
 
 // Look up the repositories of a tab, then, if the issues view is still on
 // screen, show their issues from the cache, and load them when they are
-// older than refresh_seconds or not in it. Nothing when you went to another
-// tab meanwhile: the lookup of that tab does it.
+// older than refresh_seconds or not in it, or when you pressed `r` during
+// the lookup. Nothing when you went to another tab meanwhile: the lookup of
+// that tab does it.
 async function issuesOfTab(s, windowId) {
   const latest = await syncTabRepos(windowId, s);
-  if (latest && s.view === issueView) return refreshIfStale(s);
+  if (!latest || s.view !== issueView) return;
+  return loadOf(s, issueView).asked ? refresh(s) : refreshIfStale(s);
 }
 
 // The time on the clock of pane state `s`, in milliseconds.
@@ -2643,10 +2672,13 @@ function nowOf(s) {
 
 // The load status of `view` in pane state `s`: whether its data loaded,
 // is loading, or failed with `error`, and when it last loaded. `again` asks
-// for another load when the one that runs ends.
+// for another load when the one that runs ends. `asked` says that you
+// pressed `r`: the issues view cannot load while it looks up the tab's
+// repositories, so it loads when the lookup ends while `asked` is set, and
+// clears it when it loads.
 function loadOf(s, view = s.view) {
   s.loads ??= {};
-  s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false };
+  s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false, asked: false };
   return s.loads[view.name];
 }
 
@@ -2689,9 +2721,9 @@ function flash(message, s = ui) {
 }
 
 // Select the PR with `url`, if the list shows it.
-function selectUrl(url) {
-  const at = ui.items.findIndex((pr) => pr.url === url);
-  if (at >= 0) select(at);
+function selectUrl(url, s = ui) {
+  const at = s.items.findIndex((pr) => pr.url === url);
+  if (at >= 0) select(at, s);
 }
 
 // Lay the list out again with the view's layout, and lay it out again when
@@ -2778,14 +2810,15 @@ function header(w, s = ui) {
   const { title, count, note } = s.view.header(s);
   const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
   const load = loadOf(s);
+  const error = s.view.error ? s.view.error(s) : load.error;
   const fetchedAt = fetchedAtOf(s);
   let status = "";
   let paint = dim;
   if (load.loading) {
     status = "refreshing…";
     paint = yellow;
-  } else if (load.error) {
-    status = `⚠ ${load.error}`;
+  } else if (error) {
+    status = `⚠ ${error}`;
     paint = red;
   } else if (rex.off) {
     // The list works without the bridge, but does not follow you or find
@@ -3532,6 +3565,7 @@ function onKey(key, quit, s = ui) {
     case "o":
       return openSelected(s);
     case "r":
+      loadOf(s).asked = true;
       return refresh(s);
     case "h":
     case "?":

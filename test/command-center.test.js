@@ -8,6 +8,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const cc = require("../command-center.js");
 // A real response of the search, recorded once, with made-up names.
 const recorded = require("./fixtures/search-response.json");
@@ -1228,7 +1229,7 @@ test("the issues view says why it has no issues to show", () => {
   assert.deepEqual(empty(issuePane({ tabRepos: null })), ["  Finding the repo of this tab…"]);
   assert.deepEqual(empty(issuePane({ tabRepos: [] })), ["  No repo in this tab · i back to PRs"]);
   assert.deepEqual(empty(issuePane()), ["  Loading issues…"]);
-  assert.deepEqual(empty(issuePane({ loads: { issues: { loaded: false, loading: false, error: "gh timed out" } } })), ["  gh timed out", "  r to retry"]);
+  assert.deepEqual(empty(issuePane({ issueErrors: { [JSON.stringify(["me/api", "acme/api"])]: "gh timed out" } })), ["  gh timed out", "  r to retry"]);
   assert.deepEqual(empty(loaded(issuePane())), ["  No issues on GitHub for me/api +1", "  issues are turned off, or the repo is not on GitHub"]);
   assert.deepEqual(empty(loaded(issuePane({ issueGroups: [group("acme/api", [])] }))), ["  No open issues in acme/api"]);
 });
@@ -1500,11 +1501,12 @@ test("on a tab switch the issues view looks up the new tab's repos and shows the
 // The issues cache. Demo settings give a GitHub port that counts the
 // repos each issues call asks for, and a Rex port whose tab repos are
 // `tabs[tab]` of the tab you are in, so a test can walk through tabs.
-function cachePane(t, { github = cc.githubDemo(), tabs = { w1: ["acme/api-server"] }, ...over } = {}) {
+function cachePane(t, { github = cc.githubDemo(), tabs = { w1: ["acme/api-server"] }, snapshot, ...over } = {}) {
   cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
   t.after(() => cc.useSettings(cc.settingsOf({})));
   const asked = [];
   const rex = { ...cc.noRex(), tab: "w1" };
+  if (snapshot) rex.snapshot = async () => snapshot;
   Object.defineProperty(rex, "tabRepos", { get: () => tabs[rex.tab] });
   cc.usePorts({ github: { ...github, issues: (repos) => (asked.push(repos), github.issues(repos)) }, rex });
   const clock = { now: 1_000_000 };
@@ -1599,6 +1601,46 @@ test("r loads the issues however fresh they are, and when it fails the cached is
   assert.match(cc.header(60, s), /⚠ error connecting/);
 });
 
+test("a failed load's error shows only on its tab: another tab with fresh issues has none, and back on the tab it stays over its issues", async (t) => {
+  const gh = heldGithub();
+  const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  const moved = go("w2");
+  await gh.answer(1, answered(["acme/web"], [7]));
+  await moved;
+  await go("w1");
+  const again = cc.onKey("r", () => assert.fail("quit"), s);
+  await gh.fail(2, "error connecting to api.github.com");
+  await again;
+  assert.match(cc.header(60, s), /⚠ error connecting/);
+  await go("w2");
+  assert.equal(gh.held.length, 3, "fresh: no call");
+  assert.deepEqual(numbers(s.items), [7]);
+  assert.doesNotMatch(cc.header(60, s), /⚠/, "not the error of w1");
+  assert.match(cc.header(60, s), /updated \d\d:\d\d$/);
+  await go("w1");
+  assert.equal(gh.held.length, 3, "fresh: no call");
+  assert.deepEqual(numbers(s.items), [2, 1], "the cached issues stay");
+  assert.match(cc.header(60, s), /⚠ error connecting/);
+});
+
+test("a tab whose first load failed shows its error in place of the issues only while you are on it", async (t) => {
+  const gh = heldGithub();
+  const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"] } });
+  const shown = cc.issueView.show(s);
+  await gh.answer(0, answered(["acme/api"], [2, 1]));
+  await shown;
+  const moved = go("w2");
+  await gh.fail(1, "error connecting to api.github.com");
+  await moved;
+  assert.deepEqual(cc.body(60, 10, s), ["  error connecting to api.github.com", "  r to retry"]);
+  await go("w1");
+  assert.deepEqual(numbers(s.items), [2, 1]);
+  assert.doesNotMatch(cc.header(60, s), /⚠/);
+});
+
 test("a fast walk through tabs ends on the last tab's issues, and the load of an earlier tab never shows", async (t) => {
   const gh = heldGithub();
   const { s, go } = cachePane(t, { github: gh.github, tabs: { w1: ["acme/api"], w2: ["acme/web"], w3: ["acme/docs"] } });
@@ -1653,6 +1695,33 @@ test("a fast walk whose lookups end late, to a tab not in the cache, loads only 
   assert.equal(cc.issueView.header(s).note, "acme/docs");
 });
 
+test("an r pressed while the list looks up the tab's repos loads that tab's issues when the lookup ends, however fresh", async (t) => {
+  const lookups = heldLookups(["w2"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const moved = go("w2");
+  await cc.onKey("r", () => assert.fail("quit"), s);
+  assert.deepEqual(asked, [["acme/api-server"]], "nothing of the last tab");
+  await lookups.find("w2", ["acme/api-server"]);
+  await moved;
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/api-server"]]);
+});
+
+test("an r pressed during a lookup that a later tab switch passes loads only the last tab's repos, once", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const walk = [go("w2")];
+  await cc.onKey("r", () => assert.fail("quit"), s);
+  walk.push(go("w3"));
+  await lookups.find("w2", ["acme/web"]);
+  await lookups.find("w3", ["acme/api-server"]);
+  await Promise.all(walk);
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/api-server"]]);
+  await go("w1");
+  assert.equal(asked.length, 2, "the r is used up: a fresh tab asks nothing");
+});
+
 test("the refresh timer, firing while the list looks up the repos of the tab you went to, loads nothing of the last tab", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const lookups = heldLookups(["w2"]);
@@ -1694,6 +1763,48 @@ test("after a tab switch, in the PR view and then i or in the issues view, no is
   lookedUpNext(["acme/api-server"]);
   await moved;
   assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+// The PR view over tabs w1, w2 and w3, each a pane in a git checkout of
+// acme/web on branch fix/1, fix/2 or fix/3, and a PR of each branch. The
+// tab repos come from `tabs`, as in cachePane. The list starts on PR 1.
+function prTabsPane(t, { scope, tabs }) {
+  const dir = tempDir(t);
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, stdio: "ignore" });
+  const windows = [1, 2, 3].map((n) => {
+    const cwd = path.join(dir, `w${n}`);
+    fs.mkdirSync(cwd);
+    git(cwd, "init", "-q", "-b", `fix/${n}`);
+    git(cwd, "remote", "add", "origin", "git@github.com:acme/web.git");
+    git(cwd, "commit", "-q", "--allow-empty", "-m", "start");
+    return { window_id: `w${n}`, focused_block_id: `b${n}`, blocks: [{ block_id: `b${n}`, terminal: true, cwd }] };
+  });
+  const snapshot = { sessions: [{ session_id: "s1", active_window_id: "w1", windows }] };
+  const prs = [1, 2, 3].map((n) => pr(n, { repo: "acme/web", branch: `fix/${n}` }));
+  const pane = cachePane(t, { tabs, snapshot, view: cc.prView, scope, tabRepos: ["acme/web"], prs });
+  pane.s.loads.prs = { loaded: true, loading: false, error: "", fetchedAt: 0, again: false };
+  cc.relayout(pane.s);
+  return pane;
+}
+
+test("in repo scope, a fast walk whose lookups end out of order selects the PR of the tab it ends on", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, go } = prTabsPane(t, { scope: "repo", tabs: { w1: ["acme/web"], ...lookups.tabs } });
+  assert.equal(s.selectedUrl, "u1");
+  const walk = [go("w2"), go("w3")];
+  await lookups.find("w3", ["acme/web"]);
+  await lookups.find("w2", ["acme/web"]);
+  await Promise.all(walk);
+  assert.equal(s.selectedUrl, "u3", "not the PR of w2, whose lookup ended last");
+});
+
+test("in all scope, a tab switch selects the PR of the tab", async (t) => {
+  const { s, go } = prTabsPane(t, { scope: "all", tabs: { w1: ["acme/web"] } });
+  await go("w2");
+  assert.equal(s.selectedUrl, "u2");
+  await go("w3");
+  assert.equal(s.selectedUrl, "u3");
 });
 
 test("i back to the PRs searches again only when they are older than refresh_seconds, and the timer loads them when they get old", async (t) => {
