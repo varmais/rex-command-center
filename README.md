@@ -212,9 +212,11 @@ The repo comes from the git checkouts of the panes in the tab, as for
 with the fork and its upstream as remotes, lists the issues of each repo
 that has issues turned on, under a heading for each. So a fork with issues
 off shows only the issues of its upstream. When you go to another tab, the
-list looks up its repos and shows their issues, without a key. A tab with no
-repo shows `No repo in this tab · i back to PRs`, and the list stays on
-issues until you press `i`.
+list looks up its repos and shows their issues, without a key. Until the
+lookup ends, it says `Finding the repo of this tab…`: it never shows the
+issues of the tab you left. A tab with no repo shows
+`No repo in this tab · i back to PRs`, and the list stays on issues until you
+press `i`.
 
 The line above the key hints tells you more about the selected issue: its
 number, author, assignees, comment count and all its labels. When it does not
@@ -235,8 +237,16 @@ issue in your browser, with `rex open`, or with `gh issue view --web` when
 refreshes, and the moves, the wheel and `h` work as in the PR list. `m`,
 `M`, `a` and `f` do nothing here, and the hint does not show them.
 
-The refresh timer refreshes only the list you see. `i` loads the list it
-shows. The list remembers which one you saw last in
+The list keeps the issues of each repo that it loaded while it runs. So when
+you come back to a tab, or press `i`, the issues show at once. If they loaded
+less than `refresh_seconds` ago, that is all: GitHub gets no call. If they
+are older, they show while the list loads them again, and the new ones
+replace them. The header's `updated` time is when the issues on screen were
+loaded. The PRs work the same way: `i` back to the PR list searches again
+only when the PRs are older than `refresh_seconds`.
+
+The refresh timer refreshes only the list you see, and `r` always loads it,
+however new it is. The list remembers which one you saw last in
 `~/.local/state/rex/command-center/view.json`, next to `scope.json`, so a new
 list opens in it.
 
@@ -460,8 +470,14 @@ shows without a new list. The file is `rex/command-center.toml` in
   repo has issues turned on, its labels, and its newest 100 open issues. A
   repo that GitHub cannot find, such as a remote that is not on GitHub, is
   left out.
-- **Offline or logged out.** The list keeps the last PRs that it got, and
-  shows the error in its header.
+- **A cache of the issues of each repo.** The list keeps the issues of each
+  repo it loaded, with the time it loaded them, while it runs. A tab shows
+  its repos' issues from it, and loads them again only when one of them is
+  missing or older than `refresh_seconds`. One load runs at a time: a tab
+  you go to while one runs loads after it, and when you walk through tabs
+  fast, only the last one loads.
+- **Offline or logged out.** The list keeps the last PRs and issues that it
+  got, and shows the error in its header.
 - **The snapshot.** To find the tab of a PR, the list reads each session,
   tab and pane through the bridge, with the folder, the program, the title
   and the width of each terminal. The agent of a pane comes from its Program
