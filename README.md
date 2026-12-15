@@ -80,8 +80,10 @@ These keys work in the list:
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
 | `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
+| `/` | In the issues list: [search](#search-the-issues) the titles and numbers of the issues. |
+| `l` | In the issues list: [filter by labels](#filter-by-labels). |
 | `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
-| `q`, `Esc` | Close the list. Rex closes its pane. |
+| `q`, `Esc` | Close the list. Rex closes its pane. In the issues list, `Esc` first clears the search, if there is one. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
 computer with the Rex app, also when the Rex server is on another machine. If
@@ -198,6 +200,13 @@ Each row is the issue's number, title, labels and age. The age is the time
 since the issue was opened, and the newest issues come first. When the pane
 is narrow, the labels go first, so that the title has room.
 
+Labels show in their GitHub colours, as on GitHub: on the label's colour, in
+black or white text, whichever reads better on it. That needs a terminal with
+truecolor, as Rex's is. A label with no colour, and every label when the list
+has no colour (`once`, or output that is not a terminal), is dim text. The
+detail line and the [label picker](#filter-by-labels) show labels the same
+way.
+
 The repo comes from the git checkouts of the panes in the tab, as for
 [`f`](#this-repo-or-all). A tab with several repos, such as a clone of a fork
 with the fork and its upstream as remotes, lists the issues of each repo
@@ -230,6 +239,56 @@ The refresh timer refreshes only the list you see. `i` loads the list it
 shows. The list remembers which one you saw last in
 `~/.local/state/rex/command-center/view.json`, next to `scope.json`, so a new
 list opens in it.
+
+### Search the issues
+
+`/` opens a search field on the bottom line, and the list shows only the
+issues that match as you type. An issue matches when its title has the text
+in it, in any case, or when its number starts with the text, with or without
+`#`: `#512` and `512` both find issue 512. While the field is open, every key
+types into it, also `q`, `j` and `i`. Backspace deletes.
+
+`⏎` keeps the search and goes back to moving through the list. `Esc` clears
+the search, in the field or in the list. `/` again edits the search you
+have. The header shows the search in quotes:
+
+```text
+ Issues 3 · acme/api-server · "login"                          updated 12:03
+```
+
+The search covers only the issues that the list loaded, the newest 100 of
+each repo; the header's `+N more` says when a repo has more. The selection
+stays on its issue while the issue still matches, and otherwise goes to the
+first match. When no issue matches, the list says so. Each tab's repos keep
+their own search while the list runs, so a tab you come back to shows the
+search you left it with. The search is not saved.
+
+### Filter by labels
+
+`l` opens a picker over the list, the way the help opens, with the labels of
+the tab's repos and how many of the loaded issues have each:
+
+```text
+ LABELS
+  [x] bug   3
+  [ ] docs  1
+  [x] ui    2
+```
+
+`↑` `↓` or `k` `j` move, space turns a label on or off, `⏎` applies, and
+`Esc` closes the picker and leaves the filter as it was. While it is open,
+every key goes to it. With several labels on, an issue must have all of
+them, as GitHub's `label:bug label:ui` does. The header shows the labels,
+before the search when there is one:
+
+```text
+ Issues 2 · acme/api-server · bug, ui · "login"                updated 12:03
+```
+
+When no issue has the labels, the list says so, and `l` changes them. Each
+tab's repos keep their own labels while the list runs, as they keep their
+search, and the labels are not saved. When the issues load, the filter drops
+a label that the repos no longer have.
 
 ## Merge and approve
 

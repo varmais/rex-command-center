@@ -480,6 +480,57 @@ test("an issue row is #number, title, labels and age; the labels go first when t
   for (const w of [70, 40, 34, 20]) for (const row of rows(w).slice(1)) assert.equal(cc.width(row), w, `${w}: ${row}`);
 });
 
+test("filterIssues keeps the issues whose title has the search, in any case, or whose number starts with it", () => {
+  const issues = [issue(512, { title: "Login fails on Safari" }), issue(509, { title: "Document the LOGIN limits" }), issue(98, { title: "Export 512 rows" })];
+  const found = (search) => numbers(cc.filterIssues(issues, { search }));
+  assert.deepEqual(found(""), [512, 509, 98]);
+  assert.deepEqual(found("login"), [512, 509]);
+  assert.deepEqual(found("  safari "), [512]);
+  assert.deepEqual(found("512"), [512, 98]);
+  assert.deepEqual(found("#512"), [512]);
+  assert.deepEqual(found("#5"), [512, 509]);
+  assert.deepEqual(found("50"), [509]);
+  assert.deepEqual(found("nothing"), []);
+});
+
+const labelled = (...names) => names.map((name) => ({ name, color: "" }));
+
+test("filterIssues keeps the issues that have every chosen label, with the search", () => {
+  const issues = [issue(3, { labels: labelled("bug", "ui") }), issue(2, { labels: labelled("bug") }), issue(1, { title: "Login", labels: labelled("ui") })];
+  const found = (filter) => numbers(cc.filterIssues(issues, filter));
+  assert.deepEqual(found({ labels: [] }), [3, 2, 1]);
+  assert.deepEqual(found({ labels: ["bug"] }), [3, 2]);
+  assert.deepEqual(found({ labels: ["bug", "ui"] }), [3]);
+  assert.deepEqual(found({ labels: ["ui"], search: "login" }), [1]);
+  assert.deepEqual(found({ labels: ["docs"] }), []);
+});
+
+test("labelCounts lists the labels of the repos, each with how many loaded issues have it", () => {
+  const groups = [
+    group("me/api", [issue(3, { labels: labelled("bug", "ui") }), issue(2, { labels: labelled("bug") })], {
+      labels: [{ name: "bug", color: "d73a4a" }, { name: "docs", color: "0075ca" }, { name: "ui", color: "" }],
+    }),
+    // A label of the second repo with the name of one of the first counts
+    // as the same label; a label on an issue that the repo's 100 left out
+    // still shows.
+    group("acme/api", [issue(1, { labels: [{ name: "bug", color: "ee0701" }, { name: "rare", color: "aaaaaa" }] })], { labels: [{ name: "bug", color: "ee0701" }] }),
+  ];
+  assert.deepEqual(cc.labelCounts(groups), [
+    { name: "bug", color: "d73a4a", count: 3 },
+    { name: "docs", color: "0075ca", count: 0 },
+    { name: "ui", color: "", count: 1 },
+    { name: "rare", color: "aaaaaa", count: 1 },
+  ]);
+  assert.deepEqual(cc.labelCounts([]), []);
+});
+
+test("issueLayout shows only the issues that match the search, and drops a repo with none", () => {
+  const layout = cc.issueLayout([group("acme/api", [issue(3, { title: "Login" }), issue(2)]), group("acme/web", [issue(4)])], { search: "login" });
+  assert.deepEqual(numbers(layout.items), [3]);
+  assert.deepEqual(layout.lines.map((l) => l.kind), ["repo", "issue"]);
+  assert.equal(layout.lines[0].count, 1);
+});
+
 test("long labels are cut to the room the title leaves", () => {
   const labels = ["bug", "ui", "good first issue"].map((name) => ({ name, color: "" }));
   const found = cc.issueLayout([group("acme/api", [issue(512, { title: "Login fails on Safari", labels })])]);
@@ -1194,20 +1245,213 @@ test("issueDetail says number, author, assignees, comments and every label", () 
 test("the issues view's detail line wraps to a second line, and the list gets shorter for it", () => {
   const labels = ["bug", "ui", "good first issue", "needs design"].map((name) => ({ name, color: "" }));
   const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(512, { assignees: ["teemu", "olli"], comments: 12, labels })])] }));
-  assert.deepEqual(cc.footer(40, s), [" #512 · @maija · assigned @teemu, @olli", " 12 comments · bug, ui, good first issu…", " h help  ↑↓ move  ⏎ open  i PRs  r refr…"]);
+  assert.deepEqual(cc.footer(40, s), [" #512 · @maija · assigned @teemu, @olli", " 12 comments · bug, ui, good first issu…", " h help  ↑↓ move  ⏎ open  / search  l l…"]);
   assert.deepEqual(cc.footer(100, s).length, 2);
 });
 
 test("the issues view's hint goes back to PRs, and m, M, a and f do nothing in it", () => {
   const s = loaded(issuePane({ issueGroups: [group("acme/api", [issue(2), issue(1)])] }));
-  assert.equal(cc.issueView.hint(s), "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit");
-  assert.deepEqual(Object.keys(cc.issueView.keys), ["i"]);
+  assert.equal(cc.issueView.hint(s), "h help  ↑↓ move  ⏎ open  / search  l labels  i PRs  r refresh  q quit");
+  assert.deepEqual(Object.keys(cc.issueView.keys), ["i", "/", "l"]);
   const before = JSON.stringify(s);
   for (const key of ["m", "M", "a", "f"]) cc.onKey(key, () => assert.fail("quit"), s);
   assert.equal(JSON.stringify({ ...s, input: 0 }), JSON.stringify({ ...JSON.parse(before), input: 0 }));
   const help = cc.helpLines(70, s).join("\n");
   assert.ok(help.includes("Open the selected issue"));
   for (const key of ["m ", "M ", "a ", "f "]) assert.ok(!help.includes(`  ${key} `), key);
+});
+
+// The `/` search of the issues view: the field in the footer, and what it
+// does to the list.
+const searchPane = () =>
+  loaded(
+    issuePane({
+      tabRepos: ["acme/api"],
+      issueRepos: ["acme/api"],
+      issueGroups: [group("acme/api", [issue(512, { title: "Login fails" }), issue(509, { title: "Docs" }), issue(507, { title: "Slow login" })])],
+    }),
+  );
+const type = (s, text) => {
+  for (const key of text) cc.onKey(key, () => assert.fail("quit"), s);
+};
+
+test("/ opens a search field in the footer that filters the issues on every key, and takes every key", () => {
+  const s = searchPane();
+  cc.onKey("/", () => assert.fail("quit"), s);
+  assert.equal(cc.footer(60, s).at(-1), " /   ⏎ keep  Esc clear");
+  type(s, "lo");
+  assert.deepEqual(numbers(s.items), [512, 507]);
+  type(s, "g");
+  assert.equal(cc.footer(60, s).at(-1), " /log   ⏎ keep  Esc clear");
+  // Keys the list binds go to the field while it is open.
+  type(s, "qijh");
+  assert.equal(s.view, cc.issueView);
+  assert.equal(s.help, false);
+  assert.deepEqual(s.items, []);
+  for (let i = 0; i < 4; i += 1) cc.onKey("\x7f", () => assert.fail("quit"), s);
+  assert.equal(cc.footer(60, s).at(-1), " /log   ⏎ keep  Esc clear");
+  assert.deepEqual(numbers(s.items), [512, 507]);
+  assert.match(cc.header(60, s), /^ Issues 2 · acme\/api · "log" /);
+  // In a narrow pane, the field shows the end of the text, without its keys.
+  type(s, "in fails");
+  assert.equal(cc.footer(12, s).at(-1), " /gin fails ");
+  assert.equal(cc.footer(11, s).at(-1), " /in fails ");
+});
+
+test("⏎ keeps the search, / edits it again, and Esc clears it, in the field or in the list", () => {
+  const s = searchPane();
+  const quits = [];
+  const quit = () => quits.push("quit");
+  type(s, "/log\r");
+  assert.equal(cc.footer(80, s).at(-1), " h help  ↑↓ move  ⏎ open  / search  l labels  i PRs  r refresh  q quit");
+  cc.onKey("j", quit, s);
+  assert.equal(s.items[s.selected].number, 507, "the keys move through the list again");
+  type(s, "/");
+  assert.equal(cc.footer(60, s).at(-1), " /log   ⏎ keep  Esc clear");
+  cc.onKey("esc", quit, s);
+  assert.deepEqual(numbers(s.items), [512, 509, 507]);
+  assert.match(cc.header(60, s), /^ Issues 3 · acme\/api +$/);
+  type(s, "/docs\r");
+  assert.deepEqual(numbers(s.items), [509]);
+  cc.onKey("esc", quit, s);
+  assert.deepEqual(numbers(s.items), [512, 509, 507]);
+  assert.deepEqual(quits, []);
+  cc.onKey("esc", quit, s);
+  assert.deepEqual(quits, ["quit"], "Esc with no search closes the list");
+});
+
+test("the selection stays on its issue while it matches, and goes to the first match when it does not", () => {
+  const s = searchPane();
+  cc.onKey("G", () => {}, s);
+  assert.equal(s.items[s.selected].number, 507);
+  type(s, "/login");
+  assert.equal(s.items[s.selected].number, 507);
+  cc.onKey("esc", () => {}, s);
+  type(s, "/docs\r");
+  assert.equal(s.items[s.selected].number, 509);
+  type(s, "/");
+  cc.onKey("esc", () => {}, s);
+  assert.equal(s.items[s.selected].number, 509);
+});
+
+test("when nothing matches the search, the list says so and that Esc clears it", () => {
+  const s = searchPane();
+  type(s, "/zzz\r");
+  assert.deepEqual(cc.body(60, 10, s), ['  No issues match "zzz"', "  Esc clears the search"]);
+});
+
+test("each tab's repos keep their own search, and coming back restores it", () => {
+  const s = searchPane();
+  type(s, "/login\r");
+  s.tabRepos = ["acme/web"];
+  s.issueRepos = ["acme/web"];
+  s.issueGroups = [group("acme/web", [issue(4, { title: "Web" })])];
+  cc.relayout(s);
+  assert.deepEqual(numbers(s.items), [4]);
+  assert.doesNotMatch(cc.header(60, s), /"/);
+  s.tabRepos = ["acme/api"];
+  s.issueRepos = ["acme/api"];
+  s.issueGroups = searchPane().issueGroups;
+  cc.relayout(s);
+  assert.deepEqual(numbers(s.items), [512, 507]);
+  assert.match(cc.header(60, s), /"login"/);
+});
+
+// The `l` label picker of the issues view.
+const labelPane = () =>
+  loaded(
+    issuePane({
+      tabRepos: ["acme/api"],
+      issueRepos: ["acme/api"],
+      issueGroups: [
+        group("acme/api", [issue(512, { title: "Login fails", labels: labelled("bug", "ui") }), issue(509, { labels: labelled("docs") }), issue(507, { labels: labelled("bug") })], {
+          labels: labelled("bug", "docs", "ui"),
+        }),
+      ],
+    }),
+  );
+const press = (s, ...keys) => {
+  for (const key of keys) cc.onKey(key, () => assert.fail("quit"), s);
+};
+
+test("l opens a picker of the labels with their counts over the list, and takes every key", () => {
+  const s = labelPane();
+  press(s, "l");
+  assert.deepEqual(cc.body(40, 10, s), [" LABELS", "  [ ] bug   2", "  [ ] docs  1", "  [ ] ui    1"]);
+  assert.equal(cc.footer(60, s).at(-1), " ↑↓ move  space on/off  ⏎ apply  Esc cancel");
+  press(s, "j", "j", " ", "q", "i", "h", "/");
+  assert.equal(s.view, cc.issueView);
+  assert.deepEqual(cc.body(40, 10, s), [" LABELS", "  [ ] bug   2", "  [ ] docs  1", "  [x] ui    1"]);
+  assert.deepEqual(numbers(s.items), [512, 509, 507], "the filter waits for ⏎");
+});
+
+test("the picker draws in the narrowest pane without throwing", () => {
+  const s = labelPane();
+  press(s, "l");
+  for (const w of [10, 11, 12, 13]) {
+    const lines = cc.body(w, 10, s);
+    assert.equal(lines.length, 4, `width ${w}`);
+  }
+});
+
+test("⏎ applies the labels, an issue must have all of them, and the header shows them", () => {
+  const s = labelPane();
+  press(s, "l", " ", "\r");
+  assert.deepEqual(numbers(s.items), [512, 507]);
+  assert.match(cc.header(60, s), /^ Issues 2 · acme\/api · bug +$/);
+  press(s, "l", "end", " ", "\r");
+  assert.deepEqual(numbers(s.items), [512]);
+  assert.match(cc.header(60, s), /^ Issues 1 · acme\/api · bug, ui +$/);
+  press(s, "/", "x", "\r");
+  assert.match(cc.header(60, s), /^ Issues 0 · acme\/api · bug, ui · "x" +$/);
+  assert.equal(cc.footer(70, s).at(-1), " h help  ↑↓ move  ⏎ open  / search  l labels  i PRs  r refresh  q quit");
+});
+
+test("Esc in the picker leaves the label filter as it was", () => {
+  const s = labelPane();
+  press(s, "l", " ", "\r", "l", " ", "j", " ", "esc");
+  assert.deepEqual(numbers(s.items), [512, 507]);
+  assert.match(cc.header(60, s), / · bug +$/);
+  press(s, "l");
+  assert.deepEqual(cc.body(40, 10, s).slice(1, 3), ["  [x] bug   2", "  [ ] docs  1"]);
+});
+
+test("when no issue has the labels, the list says so and that l changes them", () => {
+  const s = labelPane();
+  press(s, "l", " ", "j", " ", "\r");
+  assert.deepEqual(cc.body(60, 10, s), ["  No issues match bug, docs", "  l changes the labels"]);
+  press(s, "/", "x", "\r");
+  assert.deepEqual(cc.body(60, 10, s), ['  No issues match "x" · bug, docs', "  Esc clears the search · l changes the labels"]);
+});
+
+test("the picker scrolls to its selection, and says when the repo has no labels", () => {
+  const names = Array.from({ length: 12 }, (_, i) => `label-${String(i).padStart(2, "0")}`);
+  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)], { labels: labelled(...names) })] }));
+  press(s, "l", "end");
+  assert.deepEqual(cc.body(40, 4, s), [" LABELS", "  [ ] label-09  0", "  [ ] label-10  0", "  [ ] label-11  0"]);
+  press(s, "home");
+  assert.deepEqual(cc.body(40, 4, s), [" LABELS", "  [ ] label-00  0", "  [ ] label-01  0", "  [ ] label-02  0"]);
+  const bare = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(1)])] }));
+  press(bare, "l");
+  assert.deepEqual(cc.body(40, 4, bare), [" LABELS", "  No labels in this repo"]);
+  press(bare, "\r");
+  assert.deepEqual(numbers(bare.items), [1]);
+});
+
+test("each tab's repos keep their own labels, and a label the repo does not have is dropped", async (t) => {
+  cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const s = labelPane();
+  press(s, "l", " ", "\r");
+  // Demo's tab: its repo has a bug label, but no label named ui.
+  s.tabRepos = ["acme/api-server"];
+  cc.relayout(s);
+  assert.doesNotMatch(cc.header(60, s), /bug/);
+  s.issueFilters[JSON.stringify(["acme/api-server"])].labels = ["bug", "gone"];
+  await cc.issueView.load(s);
+  cc.relayout(s);
+  assert.match(cc.header(70, s), / · acme\/api-server · bug +$/);
+  assert.deepEqual(numbers(s.items), [512, 498, 488]);
 });
 
 test("i switches to the issues of the tab's repo and back, loads the view it shows, and remembers it", async (t) => {
@@ -1406,6 +1650,55 @@ test("colour is on in a terminal and off elsewhere, and reaches the styled text"
   assert.equal(lit.dim(""), "");
   const plain = cc.stylesOf(off);
   for (const name of ["bold", "dim", "red", "yellow", "inverse"]) assert.equal(plain[name]("Keys"), "Keys");
+});
+
+test("a label shows in its GitHub colour, with dark or light text to read on it, and dim without colour", () => {
+  const lit = cc.stylesOf(cc.settingsOf(home, [], { tty: true }));
+  // A dark red takes white text, a yellow black text.
+  assert.equal(lit.label("bug", "d73a4a"), "\x1b[48;2;215;58;74m\x1b[38;2;255;255;255mbug\x1b[39;49m");
+  assert.equal(lit.label("perf", "fbca04"), "\x1b[48;2;251;202;4m\x1b[38;2;0;0;0mperf\x1b[39;49m");
+  // No colour, or one that is not six hex digits: dim text.
+  assert.equal(lit.label("ui", ""), "\x1b[2mui\x1b[22m");
+  assert.equal(lit.label("ui", "red"), "\x1b[2mui\x1b[22m");
+  assert.equal(lit.label("", "d73a4a"), "");
+  const plain = cc.stylesOf(cc.settingsOf(home, [], { tty: false }));
+  assert.equal(plain.label("bug", "d73a4a"), "bug");
+});
+
+// Text as the terminal shows it, without its escape codes.
+const unstyled = (str) => str.replace(/\x1b\[[0-9;]*m/g, "");
+const BUG = "\x1b[48;2;215;58;74m\x1b[38;2;255;255;255m";
+const GOOD = "\x1b[48;2;112;87;255m\x1b[38;2;255;255;255m";
+const OFF = "\x1b[39;49m";
+
+test("labels show in their colours in rows, the detail line and the picker, which fit as without colour", (t) => {
+  cc.useSettings(cc.settingsOf({ HOME: "/home/ann" }, [], { tty: true }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const labels = [{ name: "bug", color: "d73a4a" }, { name: "ui", color: "" }, { name: "good first issue", color: "7057ff" }];
+  const s = loaded(issuePane({ tabRepos: ["acme/api"], issueRepos: ["acme/api"], issueGroups: [group("acme/api", [issue(512, { title: "Login fails on Safari", labels }), issue(98)], { labels })] }));
+  // The row: each label in its colour, the cut one too, and the separators dim.
+  const rows = cc.issueView.rows(s.lines, s, 45);
+  assert.equal(unstyled(rows[1]), "  #512 Login fails on Safari   bug, ui, good…");
+  assert.ok(rows[1].includes(`${BUG}bug${OFF}\x1b[2m, \x1b[22m\x1b[2mui\x1b[22m\x1b[2m, \x1b[22m${GOOD}good${OFF}\x1b[2m…\x1b[22m`), JSON.stringify(rows[1]));
+  assert.ok(rows[1].startsWith("\x1b[7m"), "the selected row is reversed");
+  for (const w of [70, 45, 40, 30]) for (const row of cc.issueView.rows(s.lines, s, w).slice(1)) assert.equal(cc.width(unstyled(row)), w);
+  // The detail line: the labels in colour, on the line they wrap to too, and
+  // the rest dim.
+  const dimmed = (text) => `\x1b[2m${text}\x1b[22m`;
+  s.items[0].comments = 12;
+  assert.deepEqual(cc.footer(40, s).slice(0, 2), [
+    ` ${dimmed("#512 · @maija · 12 comments")}`,
+    ` ${BUG}bug${OFF}${dimmed(", ")}${dimmed("ui")}${dimmed(", ")}${GOOD}good first issue${OFF}`,
+  ]);
+  assert.equal(cc.footer(70, s)[0], ` ${dimmed("#512 · @maija · 12 comments · ")}${BUG}bug${OFF}${dimmed(", ")}${dimmed("ui")}${dimmed(", ")}${GOOD}good first issue${OFF}`);
+  // Cut short: the cut label keeps its colour up to the "…".
+  assert.equal(cc.footer(21, s)[1], ` ${dimmed("12 comments · ")}${BUG}bug${OFF}${dimmed(",")}${dimmed("…")}`);
+  // The picker: each name in its colour, and the selected row reversed.
+  cc.onKey("l", () => {}, s);
+  const picker = cc.body(40, 10, s);
+  assert.deepEqual(picker.slice(1).map(unstyled), ["  [ ] bug               1", "  [ ] ui                1", "  [ ] good first issue  1"]);
+  assert.equal(picker[1], `\x1b[7m  [ ] ${BUG}bug${OFF}               1\x1b[27m`);
+  assert.equal(picker[3], `  [ ] ${GOOD}good first issue${OFF}  1`);
 });
 
 // ---------------------------------------------------------------------------

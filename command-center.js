@@ -93,7 +93,7 @@ let rex;
 
 function useSettings(s) {
   settings = s;
-  ({ bold, dim, red, yellow, inverse } = stylesOf(s));
+  ({ bold, dim, red, yellow, inverse, label } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
   rex = rexFor(s, { store, follow: () => ui.cfg.follow, onTab: (id) => onTab(id), onChange: () => draw() });
@@ -922,12 +922,53 @@ function pad(str, cells) {
   return str + " ".repeat(Math.max(0, cells - width(str)));
 }
 
+// `lines`, which wrap() or fit() made of `text`, styled: each span of `text`
+// ({ from, to, paint }) with its paint, and the rest with `rest`. Styles go
+// on after the text is measured and cut, so they never change a width. A
+// line that was cut keeps the style of each part up to its "…"; a line not
+// found in `text` is all `rest`.
+function paintLines(lines, text, spans, rest) {
+  let at = 0;
+  return lines.map((line) => {
+    let body = line;
+    let start = text.indexOf(body, at);
+    let cut = "";
+    if (start < 0 && line.endsWith("…")) {
+      body = line.slice(0, -1);
+      start = text.indexOf(body, at);
+      cut = "…";
+    }
+    if (start < 0) return rest(line);
+    at = start + body.length;
+    let out = "";
+    for (let pos = start; pos < at; ) {
+      const span = spans.find((sp) => sp.from <= pos && pos < sp.to);
+      const next = Math.min(at, span ? span.to : Math.min(Infinity, ...spans.map((sp) => sp.from).filter((f) => f > pos)));
+      out += (span ? span.paint : rest)(text.slice(pos, next));
+      pos = next;
+    }
+    return out + rest(cut);
+  });
+}
+
 // The styles of the text, with colour or without, as `settings` say. Each
 // style closes with its own off code, not a full reset, so a dim title in the
 // selected (reversed) row stays reversed.
+//
+// label(text, hex) draws a label as GitHub does: on its colour (truecolor),
+// in black or white, whichever reads better on it. A label with no colour is
+// dim, as all labels are without colour.
 function stylesOf({ color }) {
   const style = (on, off) => (s) => (color && s ? `\x1b[${on}m${s}\x1b[${off}m` : s);
-  return { bold: style(1, 22), dim: style(2, 22), red: style(31, 39), yellow: style(33, 39), inverse: style(7, 27) };
+  const dim = style(2, 22);
+  const label = (text, hex) => {
+    if (!color || !text || !/^[0-9a-f]{6}$/i.test(hex)) return dim(text);
+    const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    // Perceived lightness, as GitHub picks the text colour of a label.
+    const ink = (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? "0;0;0" : "255;255;255";
+    return `\x1b[48;2;${r};${g};${b}m\x1b[38;2;${ink}m${text}\x1b[39;49m`;
+  };
+  return { bold: style(1, 22), dim, red: style(31, 39), yellow: style(33, 39), inverse: style(7, 27), label };
 }
 
 // The styles in use. useSettings() sets them from the settings.
@@ -936,6 +977,7 @@ let dim;
 let red;
 let yellow;
 let inverse;
+let label;
 
 function age(ms) {
   const m = Math.floor(Math.max(0, Date.now() - ms) / 60000);
@@ -1139,15 +1181,18 @@ function bodyLines(lines, cols, w, selected) {
 //   groups                 the port's [{ repo, total, labels, issues }]
 //   selectedUrl, selected  the selected issue, and its place in the list
 //
+//   search, labels         the filters: only the issues that match the `/`
+//                          search and have every label show
+//
 // Returns { items, lines, selected, selectedUrl }, with the selection placed
 // as placeSelection() does.
-function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
+function issueLayout(groups, { search = "", labels = [], selectedUrl = "", selected = 0 } = {}) {
   const lines = [];
   const items = [];
   for (const g of groups) {
-    if (!g.issues.length) continue;
+    const issues = filterIssues(g.issues, { search, labels }).sort((a, b) => b.createdAt - a.createdAt);
+    if (!issues.length) continue;
     if (lines.length) lines.push({ kind: "gap" });
-    const issues = [...g.issues].sort((a, b) => b.createdAt - a.createdAt);
     lines.push({ kind: "repo", repo: g.repo, count: issues.length });
     for (const issue of issues) {
       lines.push({ kind: "issue", issue, index: items.length });
@@ -1157,9 +1202,54 @@ function issueLayout(groups, { selectedUrl = "", selected = 0 } = {}) {
   return { items, lines, ...placeSelection(items, selectedUrl, selected) };
 }
 
+// The issues that match the `/` search and have every label of `labels`
+// (as GitHub's label:a label:b does), in their order. An issue matches the
+// search when its title has it in it, in any case, or when its number
+// starts with the search's digits, with or without "#": "#5" and "5" find
+// #512 as you type it. An empty search matches every issue.
+function filterIssues(issues, { search = "", labels = [] } = {}) {
+  const text = search.trim().toLowerCase();
+  const digits = /^#?(\d+)$/.exec(text)?.[1];
+  return issues.filter((issue) => {
+    if (!labels.every((name) => issue.labels.some((l) => l.name === name))) return false;
+    if (digits && String(issue.number).startsWith(digits)) return true;
+    return issue.title.toLowerCase().includes(text);
+  });
+}
+
+// The labels of the repositories of `groups`, for the label picker:
+// [{ name, color, count }], in the order GitHub gives them, then the labels
+// that only an issue carries (a repository gives its first 100). Labels with
+// one name are one label, in the colour of the first. `count` is how many of
+// the loaded issues have the label.
+function labelCounts(groups) {
+  const labels = new Map();
+  const add = (l) => labels.has(l.name) || labels.set(l.name, { name: l.name, color: l.color, count: 0 });
+  for (const g of groups) g.labels.forEach(add);
+  for (const g of groups) {
+    for (const issue of g.issues) {
+      for (const l of issue.labels) {
+        add(l);
+        labels.get(l.name).count += 1;
+      }
+    }
+  }
+  return [...labels.values()];
+}
+
 // The labels of `issue`, as plain text: "bug, ui".
 function labelNames(issue) {
   return issue.labels.map((l) => l.name).join(", ");
+}
+
+// Where each label is in labelNames(), from `from` on, with its colour: the
+// spans of paintLines().
+function labelSpans(labels, from = 0) {
+  return labels.map((l) => {
+    const span = { from, to: from + l.name.length, paint: (text) => label(text, l.color) };
+    from = span.to + 2;
+    return span;
+  });
 }
 
 // One line about the selected issue, under the list:
@@ -1201,7 +1291,8 @@ function issueLine(issue, cols, w, selected) {
   const labels = names && labelRoom >= LABELS_MIN ? `  ${fit(names, labelRoom)}` : "";
   const title = fit(issue.title, room - width(labels));
   const gap = " ".repeat(Math.max(0, room - width(labels) - width(title)));
-  const row = `${lead}${num} ${title}${gap}${dim(`${labels}${when}`)}`;
+  const painted = labels && `  ${paintLines([labels.slice(2)], names, labelSpans(issue.labels), dim)[0]}`;
+  const row = `${lead}${num} ${title}${gap}${painted}${dim(when)}`;
   return selected ? inverse(row) : row;
 }
 
@@ -2169,10 +2260,15 @@ function noteWidth() {
 //   rows(lines, s, w)    the visible lines of the list, styled, `w` wide
 //   empty(s, w)          the lines in place of the list when it has none
 //   detail(item)         the details of the selected item ("" for none)
+//   spans(item, detail)  optional: the parts of the detail ({ from, to,
+//                        paint }) in a style of their own (see paintLines);
+//                        the rest is dim
 //   hint(s)              the keys on the bottom line
 //   help(s)              { keys, mouse, tables } for the help panel: its own
 //                        keys and mouse actions, and tables of [title, rows]
 //   keys                 { key: (s) => … } for the keys the pane leaves to it
+//   escape(s)            optional: Esc in the list. True when the view used
+//                        it (to clear a filter); else Esc closes the list
 //   open(item)           ⏎, o and a double-click
 //   click(item)          a click on an item, after it is selected
 //   start(s)             when the pane starts, before the first load
@@ -2211,6 +2307,15 @@ const ui = {
   // repositories they are of (the tab's when they were asked for).
   issueGroups: [],
   issueRepos: null,
+  // The issues view's filters of each set of tab repositories, by their
+  // JSON: see issueFilter(). Kept while the list runs, not saved.
+  issueFilters: {},
+  // A text field on the bottom line that takes every key, while it is open:
+  // see openField().
+  field: null,
+  // A picker over the list that takes every key, while it is open: see
+  // openPicker().
+  picker: null,
   // A question that waits for an answer: { prompt, choices, danger }.
   confirm: null,
   // Counts the keys and clicks, so a question that waited for GitHub knows
@@ -2332,33 +2437,52 @@ const issueView = {
     // Each repository gives its newest 100 open issues. Say how many more
     // it has, so a full list is not read as all of them.
     const more = shown ? s.issueGroups.reduce((n, g) => n + Math.max(0, g.total - g.issues.length), 0) : 0;
+    const { search, labels } = issueFilter(s);
+    const repos = reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []);
     return {
       title: "Issues",
       count: shown ? ` ${s.items.length}${more ? ` +${more} more` : ""}` : "",
-      note: reposLabel(shown && s.issueGroups.length ? s.issueGroups.map((g) => g.repo) : s.tabRepos || []),
+      note: [repos, labels.join(", "), search && `"${search}"`].filter(Boolean).join(" · "),
     };
   },
   detail: issueDetail,
+  // The labels end the detail line.
+  spans: (issue, detail) => labelSpans(issue.labels, detail.length - labelNames(issue).length),
   keys: {
     i: (s) => switchView(s),
+    "/": (s) => searchIssues(s),
+    l: (s) => pickLabels(s),
+  },
+  // Esc clears the search first, and closes the list only when there is none.
+  escape(s) {
+    const filter = issueFilter(s);
+    if (!filter.search) return false;
+    filter.search = "";
+    refilter(s);
+    return true;
   },
   open: (issue) => openInBrowser(issue, github.openIssue),
   // A click only selects: an issue has no tab.
   click() {},
   start() {},
   show: (s) => rexReady.then(() => issuesOfTab(s)),
+  // The label filter keeps only the labels that the repositories have.
   async load(s) {
     const repos = s.tabRepos;
     s.issueGroups = repos?.length ? await github.issues(repos) : [];
     s.issueRepos = repos;
+    const known = new Set(labelCounts(s.issueGroups).map((l) => l.name));
+    const filter = issueFilter(s, repos);
+    filter.labels = filter.labels.filter((name) => known.has(name));
   },
   ready() {},
   tab: (s, windowId) => issuesOfTab(s, windowId),
   layout(s) {
     const groups = issuesShown(s) ? s.issueGroups : [];
-    return { ...issueLayout(groups, { selectedUrl: s.selectedUrl, selected: s.selected }), nextExpiryAt: 0 };
+    const { search, labels } = issueFilter(s);
+    return { ...issueLayout(groups, { search, labels, selectedUrl: s.selectedUrl, selected: s.selected }), nextExpiryAt: 0 };
   },
-  hint: () => "h help  ↑↓ move  ⏎ open  i PRs  r refresh  q quit",
+  hint: () => "h help  ↑↓ move  ⏎ open  / search  l labels  i PRs  r refresh  q quit",
   rows: (lines, s, w) => issueRows(lines, issueColumns(s.items, w), w, s.selected),
   empty(s, w) {
     if (!s.tabRepos) return [`  ${dim("Finding the repo of this tab…")}`];
@@ -2370,6 +2494,12 @@ const issueView = {
     }
     if (!s.issueGroups.length) {
       return [`  No issues on GitHub for ${fit(reposLabel(s.tabRepos), w - 26)}`, `  ${dim(fit("issues are turned off, or the repo is not on GitHub", w - 2))}`];
+    }
+    const { search, labels } = issueFilter(s);
+    if ((search || labels.length) && s.issueGroups.some((g) => g.issues.length)) {
+      const what = [search && `"${search}"`, labels.join(", ")].filter(Boolean).join(" · ");
+      const how = [search && "Esc clears the search", labels.length && "l changes the labels"].filter(Boolean).join(" · ");
+      return [`  ${fit(`No issues match ${what}`, w - 2)}`, `  ${dim(fit(how, w - 2))}`];
     }
     return [`  No open issues in ${fit(reposLabel(s.issueGroups.map((g) => g.repo)), w - 20)}`];
   },
@@ -2388,6 +2518,53 @@ ui.view = prView;
 // Whether the issues view has the issues of the tab's repositories.
 function issuesShown(s) {
   return loadOf(s, issueView).loaded && JSON.stringify(s.issueRepos) === JSON.stringify(s.tabRepos);
+}
+
+// The filters of the issues view for the repositories `repos` of a tab:
+// { search, labels }. Each set of tab repositories has its own, so a tab you
+// come back to shows the filters you left it with.
+function issueFilter(s, repos = s.tabRepos) {
+  s.issueFilters ??= {};
+  return (s.issueFilters[JSON.stringify(repos || [])] ??= { search: "", labels: [] });
+}
+
+// Lay the list out again for a filter that changed. The selection stays on
+// its issue while the issue still shows, and goes to the first one when not.
+function refilter(s) {
+  const url = s.selectedUrl;
+  relayout(s);
+  if (s.items.length && s.selectedUrl !== url) select(0, s);
+}
+
+// `/`: the search field, with the search of the tab's repositories in it.
+// The list filters on every key.
+function searchIssues(s) {
+  const filter = issueFilter(s);
+  openField(s, {
+    prompt: "/",
+    hint: "⏎ keep  Esc clear",
+    text: filter.search,
+    change(text) {
+      filter.search = text;
+      refilter(s);
+    },
+  });
+}
+
+// `l`: the label picker, with the labels of the tab's repositories and the
+// label filter on. ⏎ applies what you chose.
+function pickLabels(s) {
+  const filter = issueFilter(s);
+  openPicker(s, {
+    title: "Labels",
+    options: issuesShown(s) ? labelCounts(s.issueGroups) : [],
+    on: filter.labels,
+    empty: "No labels in this repo",
+    apply(labels) {
+      filter.labels = labels;
+      refilter(s);
+    },
+  });
 }
 
 // The repositories, as the header says them: the first, and how many more.
@@ -2549,9 +2726,10 @@ function scrollTo(selLine, height, s) {
   s.scroll = Math.max(0, Math.min(s.scroll, s.lines.length - height));
 }
 
-// The lines of the list, `height` of them at most: the help panel, the
-// view's rows, or what the view says when it has none.
+// The lines of the list, `height` of them at most: the picker, the help
+// panel, the view's rows, or what the view says when it has none.
 function body(w, height, s = ui) {
+  if (s.picker) return pickerLines(w, height, s);
   if (s.help) {
     const lines = helpLines(w, s);
     s.helpScroll = Math.max(0, Math.min(s.helpScroll, lines.length - height));
@@ -2561,6 +2739,67 @@ function body(w, height, s = ui) {
   const selLine = s.lines.findIndex((l) => isRow(l) && l.index === s.selected);
   scrollTo(selLine, height, s);
   return s.view.rows(s.lines.slice(s.scroll, s.scroll + height), s, w);
+}
+
+// ---------------------------------------------------------------------------
+// Picker
+//
+// A list of options over the list, the way the help panel shows, to turn
+// some of them on: [x] for on, with a count beside each. It takes every key
+// while it is open.
+// ---------------------------------------------------------------------------
+
+// `options` are [{ name, count, color }], where a colour draws the name as a
+// label (see stylesOf); `on` the names on at first; `empty` what
+// it says with no options. ⏎ calls `apply(names)` with the names on, in the
+// order of `options`.
+function openPicker(s, { title, options, on = [], empty, apply }) {
+  s.picker = { title, options, on: [...on], empty, apply, at: 0, scroll: 0 };
+}
+
+// The picker, `height` lines at most: its title, then the options around
+// the selected one.
+function pickerLines(w, height, s) {
+  const p = s.picker;
+  const lines = [` ${bold(p.title.toUpperCase())}`];
+  if (!p.options.length) return [...lines, `  ${dim(p.empty)}`];
+  const rows = Math.max(1, height - 1);
+  if (p.at < p.scroll) p.scroll = p.at;
+  if (p.at >= p.scroll + rows) p.scroll = p.at - rows + 1;
+  p.scroll = Math.max(0, Math.min(p.scroll, p.options.length - rows));
+  const countWidth = Math.max(...p.options.map((o) => String(o.count).length));
+  // At least 0: the narrowest pane leaves no room for the names.
+  const nameWidth = Math.max(0, Math.min(Math.max(...p.options.map((o) => width(o.name))), w - 10 - countWidth));
+  p.options.slice(p.scroll, p.scroll + rows).forEach((o, i) => {
+    const mark = p.on.includes(o.name) ? "[x]" : "[ ]";
+    const name = fit(o.name, nameWidth);
+    const painted = paintLines([name], o.name, [{ from: 0, to: o.name.length, paint: (text) => label(text, o.color) }], (text) => text)[0];
+    const row = `  ${mark} ${painted}${" ".repeat(nameWidth - width(name))}  ${String(o.count).padStart(countWidth)}`;
+    lines.push(p.scroll + i === p.at ? inverse(row) : row);
+  });
+  return lines;
+}
+
+// A key while the picker is open: the moves and the wheel move, space turns
+// the selected option on or off, ⏎ applies, Esc closes it as it was. Other
+// keys do nothing.
+function pickerKey(key, s) {
+  const p = s.picker;
+  const page = Math.max(1, listHeight(s) - 2);
+  const wheel = wheelOf(key);
+  if (typeof key === "object" && !wheel) return;
+  const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page, home: -Infinity, g: -Infinity, end: Infinity, G: Infinity }[wheel || key];
+  if (step) {
+    p.at = Math.max(0, Math.min(p.options.length - 1, p.at + step));
+  } else if (key === " " && p.options.length) {
+    const { name } = p.options[p.at];
+    p.on = p.on.includes(name) ? p.on.filter((n) => n !== name) : [...p.on, name];
+  } else if (key === "\r") {
+    s.picker = null;
+    p.apply(p.options.map((o) => o.name).filter((name) => p.on.includes(name)));
+  } else if (key === "esc") {
+    s.picker = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2603,6 +2842,9 @@ const PR_HELP_MOUSE = [
 
 const ISSUE_HELP_KEYS = [
   ["⏎  o", "Open the selected issue in your browser"],
+  ["/", "Search the titles and numbers of the loaded issues: ⏎ keeps, Esc clears"],
+  ["l", "Filter by labels: space turns one on or off, ⏎ applies; an issue needs all"],
+  ["Esc", "Clear the search, if there is one (else close the list)"],
   ["i", "Show your pull requests"],
 ];
 
@@ -2688,18 +2930,33 @@ function screenWidth() {
 // item, then the question, the message or the hint.
 function footer(w, s = ui) {
   const room = w - 1;
-  const detail = s.view.detail(s.lines.length ? s.items[s.selected] : null);
-  const lines = wrap(detail, room, DETAIL_LINES, " · ").map((l) => ` ${dim(l)}`);
+  const item = s.lines.length ? s.items[s.selected] : null;
+  const detail = s.view.detail(item);
+  const spans = item && s.view.spans ? s.view.spans(item, detail) : [];
+  const lines = paintLines(wrap(detail, room, DETAIL_LINES, " · "), detail, spans, dim).map((l) => ` ${l}`);
   if (s.confirm) {
     const paint = s.confirm.danger ? red : yellow;
     lines.push(...wrap(s.confirm.prompt, room, MESSAGE_LINES, " · ").map((l) => ` ${paint(l)}`));
+  } else if (s.field) {
+    lines.push(` ${fieldLine(s.field, room)}`);
   } else if (s.flash) {
     lines.push(...wrap(s.flash, room, MESSAGE_LINES).map((l) => ` ${dim(l)}`));
   } else {
-    const hint = s.help ? "↑↓ scroll  any other key closes the help" : s.view.hint(s);
+    const hint = s.picker ? "↑↓ move  space on/off  ⏎ apply  Esc cancel" : s.help ? "↑↓ scroll  any other key closes the help" : s.view.hint(s);
     lines.push(` ${dim(fit(hint, room))}`);
   }
   return lines;
+}
+
+// The text field: its prompt, the end of its text that fits, a cursor, and
+// its keys when they fit too.
+function fieldLine({ prompt, text, hint }, room) {
+  const keys = `  ${hint}`;
+  const space = room - width(prompt) - 1; // the cursor takes a cell
+  const showKeys = width(text) + width(keys) <= space;
+  let shown = text;
+  while (width(shown) > Math.max(0, space)) shown = [...shown].slice(1).join("");
+  return `${prompt}${shown}${inverse(" ")}${showKeys ? dim(keys) : ""}`;
 }
 
 // How many rows the list has now: the screen without the header, the blank
@@ -3078,12 +3335,46 @@ function onMouse({ button, row, press }, s = ui) {
   else s.view.click(s.items[line.index]);
 }
 
+// "up" or "down" for a turn of the mouse wheel, else "".
+function wheelOf(key) {
+  return typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+}
+
+// A text field on the bottom line: `change(text)` hears each edit. It takes
+// every key while it is open, so `q`, `j` or `i` type themselves.
+function openField(s, { prompt, hint, text = "", change }) {
+  s.field = { prompt, hint, text, change };
+}
+
+// A key while the field is open: a character types, Backspace deletes, ⏎
+// closes the field and keeps the text, and Esc clears the text and closes
+// it. The mouse and the other keys do nothing.
+function fieldKey(key, s) {
+  const field = s.field;
+  if (typeof key !== "string") return;
+  if (key === "\r") {
+    s.field = null;
+    return;
+  }
+  if (key === "esc") {
+    s.field = null;
+    field.text = "";
+  } else if (key === "\x7f" || key === "\b") {
+    field.text = [...field.text].slice(0, -1).join("");
+  } else if (key.length === 1 && key >= " ") {
+    field.text += key;
+  } else {
+    return;
+  }
+  field.change(field.text);
+}
+
 // A key while the help is open: the arrows, the pages and the wheel scroll
 // it, and any other key or a click closes it. So `q` and Esc close the help,
 // not the list.
 function helpKey(key, s = ui) {
   const page = Math.max(1, listHeight(s) - 1);
-  const wheel = typeof key === "object" && key.button & 64 ? ((key.button & 3) === 0 ? "up" : "down") : "";
+  const wheel = wheelOf(key);
   if (typeof key === "object" && !wheel && (!key.press || key.button & 32)) return; // a release or a motion
   const step = { up: -1, k: -1, down: 1, j: 1, pageup: -page, pagedown: page }[wheel || key];
   if (step) {
@@ -3110,12 +3401,16 @@ function onKey(key, quit, s = ui) {
     if (choice) return choice();
     return flash("Cancelled", s);
   }
+  if (s.field) return fieldKey(key, s);
+  if (s.picker) return pickerKey(key, s);
   if (s.help) return helpKey(key, s);
   if (typeof key === "object") return onMouse(key, s);
   const page = Math.max(1, listHeight(s) - 1);
   switch (key) {
-    case "q":
     case "esc":
+      if (s.view.escape?.(s)) return;
+      return quit();
+    case "q":
     case "\x03": // Ctrl-C
       return quit();
     case "up":
@@ -3246,6 +3541,8 @@ if (require.main === module) {
     mergedQuery,
     listView,
     issueLayout,
+    filterIssues,
+    labelCounts,
     issueDetail,
     rulesPath,
     question,
