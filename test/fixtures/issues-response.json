@@ -1,0 +1,67 @@
+{
+  "data": {
+    "r0": {
+      "nameWithOwner": "me/api-server",
+      "hasIssuesEnabled": false,
+      "labels": {
+        "nodes": []
+      },
+      "issues": {
+        "totalCount": 0,
+        "nodes": []
+      }
+    },
+    "r1": {
+      "nameWithOwner": "Acme/api-server",
+      "hasIssuesEnabled": true,
+      "labels": {
+        "nodes": [
+          { "name": "bug", "color": "d73a4a" },
+          { "name": "ui", "color": "1d76db" },
+          { "name": "good first issue", "color": "7057ff" },
+          { "name": "question", "color": "" }
+        ]
+      },
+      "issues": {
+        "totalCount": 104,
+        "nodes": [
+          {
+            "number": 512,
+            "title": "Login fails on Safari\twhen cookies are blocked",
+            "url": "https://github.com/Acme/api-server/issues/512",
+            "createdAt": "2026-12-14T10:00:00Z",
+            "author": { "login": "maija" },
+            "assignees": { "nodes": [{ "login": "teemu" }] },
+            "comments": { "totalCount": 4 },
+            "labels": {
+              "nodes": [
+                { "name": "bug", "color": "d73a4a" },
+                { "name": "ui", "color": "1d76db" }
+              ]
+            }
+          },
+          {
+            "number": 509,
+            "title": "Document the rate limits",
+            "url": "https://github.com/Acme/api-server/issues/509",
+            "createdAt": "2026-12-12T08:30:00Z",
+            "author": null,
+            "assignees": { "nodes": [] },
+            "comments": { "totalCount": 0 },
+            "labels": { "nodes": [{ "name": "question", "color": "not-a-colour" }] }
+          },
+          {
+            "number": 498,
+            "title": "Export to CSV",
+            "url": "https://github.com/Acme/api-server/issues/498",
+            "createdAt": "2026-11-30T15:00:00Z",
+            "author": { "login": "olli" },
+            "assignees": { "nodes": [{ "login": "maija" }, { "login": "olli" }] },
+            "comments": { "totalCount": 1 },
+            "labels": { "nodes": [] }
+          }
+        ]
+      }
+    }
+  }
+}

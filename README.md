@@ -1,6 +1,6 @@
 # rex-command-center
 
-> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is the pull requests that wait for your review, your open pull requests and the pull requests that merged in the last five minutes, with marks for CI, merge conflicts, reviews and open review threads. You can merge and approve from the list.
+> A [Rex](https://www.superlogical.com/rex) pane that lists the work you have in flight. For now, that is the pull requests that wait for your review, your open pull requests and the pull requests that merged in the last five minutes, with marks for CI, merge conflicts, reviews and open review threads. You can merge and approve from the list. `i` shows the open issues of the repo of the tab you are in instead.
 
 ![The Command Center pane lists thirteen pull requests from four repositories. Each pull request has marks for its checks, its review state, its merge conflicts and its open review threads. One pull request is merged.](docs/screenshot.png)
 
@@ -79,6 +79,7 @@ These keys work in the list:
 | `M` | [Merge as admin](#admin-merge), past the rules of the base branch, when GitHub lets you. The list asks first, in red. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
 | `f` | Show only the PRs of the repo of the tab you are in, or all PRs again. |
+| `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
 | `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
 | `q`, `Esc` | Close the list. Rex closes its pane. |
 
@@ -177,6 +178,58 @@ again. A tab with no checkout shows all PRs, and the header says so.
 The list remembers the choice in
 `~/.local/state/rex/command-center/scope.json` (under `XDG_STATE_HOME` if you
 set it), so a new list starts the same way.
+
+## Issues
+
+`i` switches the list between your PRs and the open issues of the repo of
+the tab you are in. `i` again goes back to the PRs, where you left them. The
+hint says where `i` goes: `i issues` in the PR list and `i PRs` in the
+issues list, and a short message confirms the switch.
+
+```text
+ Issues 24 +8 more · acme/api-server                        updated 12:03
+
+ acme/api-server 24
+  #512 Login fails on Safari when cookies are blocked      bug, ui  35m
+  #509 Document the rate limits of the export API             docs   5h
+```
+
+Each row is the issue's number, title, labels and age. The age is the time
+since the issue was opened, and the newest issues come first. When the pane
+is narrow, the labels go first, so that the title has room.
+
+The repo comes from the git checkouts of the panes in the tab, as for
+[`f`](#this-repo-or-all). A tab with several repos, such as a clone of a fork
+with the fork and its upstream as remotes, lists the issues of each repo
+that has issues turned on, under a heading for each. So a fork with issues
+off shows only the issues of its upstream. When you go to another tab, the
+list looks up its repos and shows their issues, without a key. A tab with no
+repo shows `No repo in this tab · i back to PRs`, and the list stays on
+issues until you press `i`.
+
+The line above the key hints tells you more about the selected issue: its
+number, author, assignees, comment count and all its labels. When it does not
+fit, it wraps onto a second line, and the list is one line shorter:
+
+```text
+ #512 · @maija · assigned @teemu · 4 comments · bug, ui
+```
+
+Nobody assigned and no comments are left out.
+
+The list loads the newest 100 open issues of each repo. When a repo has
+more, the header says how many more, for example `Issues 100 +8 more`.
+
+The issues list is read-only. `⏎`, `o` and a double-click open the selected
+issue in your browser, with `rex open`, or with `gh issue view --web` when
+`rex open` fails. A click selects an issue and does not go to a tab. `r`
+refreshes, and the moves, the wheel and `h` work as in the PR list. `m`,
+`M`, `a` and `f` do nothing here, and the hint does not show them.
+
+The refresh timer refreshes only the list you see. `i` loads the list it
+shows. The list remembers which one you saw last in
+`~/.local/state/rex/command-center/view.json`, next to `scope.json`, so a new
+list opens in it.
 
 ## Merge and approve
 
@@ -343,6 +396,11 @@ shows without a new list. The file is `rex/command-center.toml` in
   finds more, the header says how many more, for example
   `Pull requests 50 +23 more`. For each PR, it counts up to 100 checks and
   100 review threads.
+- **One GitHub call for the issues.** The issues list asks for the open
+  issues of every repo of the tab in one GraphQL request, with whether each
+  repo has issues turned on, its labels, and its newest 100 open issues. A
+  repo that GitHub cannot find, such as a remote that is not on GitHub, is
+  left out.
 - **Offline or logged out.** The list keeps the last PRs that it got, and
   shows the error in its header.
 - **The snapshot.** To find the tab of a PR, the list reads each session,
@@ -403,8 +461,8 @@ shows without a new list. The file is `rex/command-center.toml` in
 - **Intel tools on Apple Silicon.** Without Rosetta, an Intel build of `gh` or
   `git` cannot start. The list then tries the same tool from
   `/opt/homebrew/bin`.
-- **Demo mode.** With `COMMAND_CENTER_DEMO=1`, the list shows made-up PRs in
-  made-up repositories. Use it for screenshots that must not show your own
+- **Demo mode.** With `COMMAND_CENTER_DEMO=1`, the list shows made-up PRs and
+  issues in made-up repositories. Use it for screenshots that must not show your own
   repositories:
 
   ```sh
