@@ -2201,16 +2201,16 @@ async function tabFor(pr) {
   return best ? { session_id: best.session_id, window_id: best.window_id } : null;
 }
 
-// The PR that the tab `windowId` works on (without an ID, the tab you are
-// in), or null. The selected PR stays when the tab works on it, as it does
+// The PR of the list in pane state `s` that the tab `windowId` works on
+// (without an ID, the tab you are in), or null. The selected PR stays when the tab works on it, as it does
 // when you went there with a click. Otherwise the PR of the focused pane
 // comes first, then the PR of an agent, then the PR of any pane.
-async function prOfTab(windowId) {
+async function prOfTab(windowId, s = ui) {
   const snap = await rex.snapshot();
   const id = windowId || (await ownSessionIn(snap))?.active_window_id;
   const looks = await withCheckouts(panesOf(snap).filter((p) => p.window_id === id));
-  const prs = ui.items;
-  const selected = prs[ui.selected];
+  const prs = s.items;
+  const selected = prs[s.selected];
   if (looks.some((l) => worksOn(l, selected))) return selected;
   const rank = (l) => (l.pane.focused ? 0 : l.pane.agent ? 1 : 2);
   for (const l of looks.sort((a, b) => rank(a) - rank(b))) {
@@ -2225,14 +2225,14 @@ async function prOfTab(windowId) {
 // the lookup.
 let tabSync = 0;
 
-async function selectTabPr(windowId) {
+async function selectTabPr(windowId, s = ui) {
   const sync = ++tabSync;
-  const before = ui.selectedUrl;
-  const pr = await prOfTab(windowId);
-  if (!pr || sync !== tabSync || ui.selectedUrl !== before) return;
+  const before = s.selectedUrl;
+  const pr = await prOfTab(windowId, s);
+  if (!pr || sync !== tabSync || s.selectedUrl !== before) return;
   // By URL: a refresh during the lookup gives new PR objects, and a PR the
   // list no longer shows leaves the selection where it is.
-  selectUrl(pr.url);
+  selectUrl(pr.url, s);
   draw();
 }
 
@@ -2410,14 +2410,15 @@ const prView = {
     ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
   },
   // The list starts on the PR of the tab you are in.
-  ready() {
-    rexReady.then(() => selectTabPr());
+  ready(s) {
+    rexReady.then(() => selectTabPr(undefined, s));
   },
   // In "repo" scope, show the PRs of the new tab first, then select the PR
-  // of the tab.
+  // of the tab. Nothing when you went to another tab meanwhile: the lookup
+  // of that tab selects its PR.
   async tab(s, windowId) {
-    if (s.scope === "repo") await syncTabRepos(windowId);
-    selectTabPr(windowId);
+    if (s.scope === "repo" && !(await syncTabRepos(windowId, s))) return;
+    return selectTabPr(windowId, s);
   },
   layout(s, now) {
     const v = listView(s.prs, { cfg: s.cfg, scope: s.scope, tabRepos: s.tabRepos, now, selectedUrl: s.selectedUrl, selected: s.selected });
@@ -2689,9 +2690,9 @@ function flash(message, s = ui) {
 }
 
 // Select the PR with `url`, if the list shows it.
-function selectUrl(url) {
-  const at = ui.items.findIndex((pr) => pr.url === url);
-  if (at >= 0) select(at);
+function selectUrl(url, s = ui) {
+  const at = s.items.findIndex((pr) => pr.url === url);
+  if (at >= 0) select(at, s);
 }
 
 // Lay the list out again with the view's layout, and lay it out again when

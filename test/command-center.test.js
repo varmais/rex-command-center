@@ -8,6 +8,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const cc = require("../command-center.js");
 // A real response of the search, recorded once, with made-up names.
 const recorded = require("./fixtures/search-response.json");
@@ -1500,11 +1501,12 @@ test("on a tab switch the issues view looks up the new tab's repos and shows the
 // The issues cache. Demo settings give a GitHub port that counts the
 // repos each issues call asks for, and a Rex port whose tab repos are
 // `tabs[tab]` of the tab you are in, so a test can walk through tabs.
-function cachePane(t, { github = cc.githubDemo(), tabs = { w1: ["acme/api-server"] }, ...over } = {}) {
+function cachePane(t, { github = cc.githubDemo(), tabs = { w1: ["acme/api-server"] }, snapshot, ...over } = {}) {
   cc.useSettings(cc.settingsOf({ HOME: tempDir(t), COMMAND_CENTER_DEMO: "1" }));
   t.after(() => cc.useSettings(cc.settingsOf({})));
   const asked = [];
   const rex = { ...cc.noRex(), tab: "w1" };
+  if (snapshot) rex.snapshot = async () => snapshot;
   Object.defineProperty(rex, "tabRepos", { get: () => tabs[rex.tab] });
   cc.usePorts({ github: { ...github, issues: (repos) => (asked.push(repos), github.issues(repos)) }, rex });
   const clock = { now: 1_000_000 };
@@ -1694,6 +1696,48 @@ test("after a tab switch, in the PR view and then i or in the issues view, no is
   lookedUpNext(["acme/api-server"]);
   await moved;
   assert.equal(cc.body(60, 10, s)[0], " acme/api-server 8");
+});
+
+// The PR view over tabs w1, w2 and w3, each a pane in a git checkout of
+// acme/web on branch fix/1, fix/2 or fix/3, and a PR of each branch. The
+// tab repos come from `tabs`, as in cachePane. The list starts on PR 1.
+function prTabsPane(t, { scope, tabs }) {
+  const dir = tempDir(t);
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, stdio: "ignore" });
+  const windows = [1, 2, 3].map((n) => {
+    const cwd = path.join(dir, `w${n}`);
+    fs.mkdirSync(cwd);
+    git(cwd, "init", "-q", "-b", `fix/${n}`);
+    git(cwd, "remote", "add", "origin", "git@github.com:acme/web.git");
+    git(cwd, "commit", "-q", "--allow-empty", "-m", "start");
+    return { window_id: `w${n}`, focused_block_id: `b${n}`, blocks: [{ block_id: `b${n}`, terminal: true, cwd }] };
+  });
+  const snapshot = { sessions: [{ session_id: "s1", active_window_id: "w1", windows }] };
+  const prs = [1, 2, 3].map((n) => pr(n, { repo: "acme/web", branch: `fix/${n}` }));
+  const pane = cachePane(t, { tabs, snapshot, view: cc.prView, scope, tabRepos: ["acme/web"], prs });
+  pane.s.loads.prs = { loaded: true, loading: false, error: "", fetchedAt: 0, again: false };
+  cc.relayout(pane.s);
+  return pane;
+}
+
+test("in repo scope, a fast walk whose lookups end out of order selects the PR of the tab it ends on", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, go } = prTabsPane(t, { scope: "repo", tabs: { w1: ["acme/web"], ...lookups.tabs } });
+  assert.equal(s.selectedUrl, "u1");
+  const walk = [go("w2"), go("w3")];
+  await lookups.find("w3", ["acme/web"]);
+  await lookups.find("w2", ["acme/web"]);
+  await Promise.all(walk);
+  assert.equal(s.selectedUrl, "u3", "not the PR of w2, whose lookup ended last");
+});
+
+test("in all scope, a tab switch selects the PR of the tab", async (t) => {
+  const { s, go } = prTabsPane(t, { scope: "all", tabs: { w1: ["acme/web"] } });
+  await go("w2");
+  assert.equal(s.selectedUrl, "u2");
+  await go("w3");
+  assert.equal(s.selectedUrl, "u3");
 });
 
 test("i back to the PRs searches again only when they are older than refresh_seconds, and the timer loads them when they get old", async (t) => {
