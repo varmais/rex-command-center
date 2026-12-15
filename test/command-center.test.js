@@ -804,6 +804,157 @@ test("helpLines lists every key, the marks and the configuration, within the wid
   for (const line of lines) assert.ok(cc.width(line) <= 70, line);
 });
 
+// The view seam: the pane draws and answers keys through its current view.
+// A made-up second view shows that the shared parts take each part from it.
+function fakeView(over = {}) {
+  const calls = [];
+  const view = {
+    header: () => ({ title: "Things", count: " 3 +1 more", note: "here" }),
+    rows: (lines, s, w) => lines.map((l) => `row ${l.name} ${w}${l.index === s.selected ? " *" : ""}`),
+    empty: () => ["nothing here"],
+    detail: (item) => (item ? `about ${item.name}` : ""),
+    hint: () => "x things",
+    help: () => ({ keys: [["x", "Do a thing"]], mouse: [["Click", "Pick a thing"]], tables: [["Kinds", [["t", "A thing"]]]] }),
+    keys: { x: (s) => calls.push(["x", s.selected]) },
+    open: (item) => calls.push(["open", item.name]),
+    click: (item) => calls.push(["click", item.name]),
+    ...over,
+  };
+  return { view, calls };
+}
+
+// A pane state on `view`, with three things in one group.
+function paneOf(view, over = {}) {
+  const items = ["a", "b", "c"].map((name) => ({ name, url: `u/${name}` }));
+  return {
+    view,
+    cfg: cc.makeConfig({}),
+    items,
+    lines: [{ kind: "group", name: "g" }, ...items.map((item, index) => ({ kind: "thing", name: item.name, index }))],
+    selected: 1,
+    selectedUrl: "u/b",
+    scroll: 0,
+    loaded: true,
+    loading: false,
+    error: "",
+    fetchedAt: 0,
+    confirm: null,
+    flash: "",
+    help: false,
+    helpScroll: 0,
+    input: 0,
+    ...over,
+  };
+}
+
+test("the header takes its title, count and note from the view, and keeps the status", () => {
+  const { view } = fakeView();
+  assert.equal(cc.header(40, paneOf(view)), " Things 3 +1 more · here".padEnd(40));
+  assert.match(cc.header(40, paneOf(view, { loading: true })), /^ Things 3 \+1 more · here +refreshing…$/);
+  assert.equal(cc.header(20, paneOf(fakeView({ header: () => ({ title: "Things", count: "", note: "" }) }).view)), " Things".padEnd(20));
+});
+
+test("the body draws the visible lines with the view's rows, and its empty lines when there are none", () => {
+  const { view } = fakeView();
+  assert.deepEqual(cc.body(30, 10, paneOf(view)), ["row g 30", "row a 30", "row b 30 *", "row c 30"]);
+  assert.deepEqual(cc.body(30, 10, paneOf(view, { items: [], lines: [] })), ["nothing here"]);
+});
+
+test("the body scrolls to the selected item, with the heading above the first one", () => {
+  const { view } = fakeView();
+  const s = paneOf(view, { selected: 2, selectedUrl: "u/c" });
+  assert.deepEqual(cc.body(30, 2, s), ["row b 30", "row c 30 *"]);
+  s.selected = 0;
+  assert.deepEqual(cc.body(30, 2, s), ["row g 30", "row a 30 *"]);
+});
+
+test("the help panel takes the place of the view's rows", () => {
+  const { view } = fakeView();
+  const lines = cc.body(40, 50, paneOf(view, { help: true }));
+  assert.ok(lines.some((l) => l.includes("Do a thing")));
+  assert.ok(!lines.some((l) => l.startsWith("row ")));
+});
+
+test("the footer has the view's detail of the selected item, then its hint", () => {
+  const { view } = fakeView();
+  assert.deepEqual(cc.footer(40, paneOf(view)), [" about b", " x things"]);
+  assert.deepEqual(cc.footer(40, paneOf(view, { items: [], lines: [] })), [" ", " x things"]);
+});
+
+test("the question, the message and the hint of the help are the pane's, not the view's", () => {
+  const { view } = fakeView();
+  const asking = { prompt: "Sure? y does it", choices: {}, danger: false };
+  assert.deepEqual(cc.footer(40, paneOf(view, { confirm: asking })), [" about b", " Sure? y does it"]);
+  assert.deepEqual(cc.footer(40, paneOf(view, { flash: "Done" })), [" about b", " Done"]);
+  assert.deepEqual(cc.footer(60, paneOf(view, { help: true })), [" about b", " ↑↓ scroll  any other key closes the help"]);
+});
+
+test("a key the view binds goes to the view; one it does not bind does nothing", () => {
+  const { view, calls } = fakeView();
+  const s = paneOf(view);
+  const quit = () => calls.push(["quit"]);
+  cc.onKey("x", quit, s);
+  cc.onKey("m", quit, s);
+  cc.onKey("f", quit, s);
+  assert.deepEqual(calls, [["x", 1]]);
+  assert.equal(s.confirm, null);
+  assert.equal(s.flash, "");
+});
+
+test("moving, opening, help and quitting are the pane's keys, for any view", () => {
+  const { view, calls } = fakeView({ keys: { j: () => calls.push(["view j"]), q: () => calls.push(["view q"]) } });
+  const s = paneOf(view);
+  const quit = () => calls.push(["quit"]);
+  cc.onKey("j", quit, s);
+  assert.deepEqual([s.selected, s.selectedUrl], [2, "u/c"]);
+  cc.onKey("g", quit, s);
+  assert.deepEqual([s.selected, s.selectedUrl], [0, "u/a"]);
+  cc.onKey("\r", quit, s);
+  cc.onKey("h", quit, s);
+  assert.equal(s.help, true);
+  cc.onKey("x", quit, s);
+  assert.equal(s.help, false);
+  cc.onKey("q", quit, s);
+  assert.deepEqual(calls, [["open", "a"], ["quit"]]);
+});
+
+test("a click selects an item and hands it to the view; a double-click opens it", () => {
+  const { view, calls } = fakeView();
+  const s = paneOf(view);
+  // The list starts on row 3: the heading, then a, b and c.
+  const click = (row) => cc.onKey({ button: 0, row, press: true }, () => {}, s);
+  click(3);
+  assert.deepEqual(calls, []);
+  click(6);
+  assert.deepEqual([s.selected, s.selectedUrl], [2, "u/c"]);
+  click(6);
+  assert.deepEqual(calls, [["click", "c"], ["open", "c"]]);
+});
+
+test("the pane takes its items, lines and selection from the view's layout", () => {
+  const z = { name: "z", url: "u/z" };
+  const seen = [];
+  const layout = (s) => {
+    seen.push([s.selected, s.selectedUrl]);
+    return { items: [z], lines: [{ kind: "thing", name: "z", index: 0 }], selected: 0, selectedUrl: "u/z", nextExpiryAt: 0 };
+  };
+  const s = paneOf(fakeView({ layout }).view);
+  cc.relayout(s);
+  assert.deepEqual(seen, [[1, "u/b"]]);
+  assert.deepEqual([s.items, s.lines, s.selected, s.selectedUrl], [[z], [{ kind: "thing", name: "z", index: 0 }], 0, "u/z"]);
+});
+
+test("the PR view's header and hint are the list's as before", () => {
+  const prs = [{ url: "u/1" }, { url: "u/2" }];
+  const pane = (over) => paneOf(cc.prView, { items: prs, hidden: 0, scope: "all", tabRepos: null, ...over });
+  assert.deepEqual(cc.prView.header(pane({})), { title: "Pull requests", count: " 2", note: "" });
+  assert.deepEqual(cc.prView.header(pane({ hidden: 7, scope: "repo", tabRepos: ["acme/web"] })), { title: "Pull requests", count: " 2 +7 more", note: "acme/web" });
+  assert.equal(cc.prView.header(pane({ loaded: false })).count, "");
+  assert.equal(cc.prView.hint(pane({})), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f this repo  r refresh  q quit");
+  assert.equal(cc.prView.hint(pane({ scope: "repo" })), "h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f all  r refresh  q quit");
+  assert.deepEqual(Object.keys(cc.prView.keys).sort(), ["M", "a", "f", "m"]);
+});
+
 // Settings: what the list takes from its environment. A home folder in the
 // environment, so that the paths do not depend on the machine.
 const home = { HOME: "/home/ann" };
