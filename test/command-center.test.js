@@ -1655,6 +1655,33 @@ test("a fast walk whose lookups end late, to a tab not in the cache, loads only 
   assert.equal(cc.issueView.header(s).note, "acme/docs");
 });
 
+test("an r pressed while the list looks up the tab's repos loads that tab's issues when the lookup ends, however fresh", async (t) => {
+  const lookups = heldLookups(["w2"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const moved = go("w2");
+  await cc.onKey("r", () => assert.fail("quit"), s);
+  assert.deepEqual(asked, [["acme/api-server"]], "nothing of the last tab");
+  await lookups.find("w2", ["acme/api-server"]);
+  await moved;
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/api-server"]]);
+});
+
+test("an r pressed during a lookup that a later tab switch passes loads only the last tab's repos, once", async (t) => {
+  const lookups = heldLookups(["w2", "w3"]);
+  const { s, asked, go } = cachePane(t, { tabs: { w1: ["acme/api-server"], ...lookups.tabs } });
+  await cc.issueView.show(s);
+  const walk = [go("w2")];
+  await cc.onKey("r", () => assert.fail("quit"), s);
+  walk.push(go("w3"));
+  await lookups.find("w2", ["acme/web"]);
+  await lookups.find("w3", ["acme/api-server"]);
+  await Promise.all(walk);
+  assert.deepEqual(asked, [["acme/api-server"], ["acme/api-server"]]);
+  await go("w1");
+  assert.equal(asked.length, 2, "the r is used up: a fresh tab asks nothing");
+});
+
 test("the refresh timer, firing while the list looks up the repos of the tab you went to, loads nothing of the last tab", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const lookups = heldLookups(["w2"]);

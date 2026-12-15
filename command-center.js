@@ -2494,10 +2494,13 @@ const issueView = {
   show: (s) => rexReady.then(() => issuesOfTab(s)),
   // Load the issues of the tab's repositories into the cache, each with the
   // time it was fetched. Nothing while they are not known: the repositories
-  // in tabRepos may be the last tab's.
+  // in tabRepos may be the last tab's. An `r` then stays asked, and the
+  // lookup loads them when it ends (see issuesOfTab).
   async load(s) {
     const repos = knownRepos(s);
-    if (!repos?.length) return;
+    if (!repos) return;
+    loadOf(s, issueView).asked = false;
+    if (!repos.length) return;
     const groups = await github.issues(repos);
     const fetchedAt = nowOf(s);
     s.issueCache ??= {};
@@ -2630,11 +2633,13 @@ function reposLabel(repos) {
 
 // Look up the repositories of a tab, then, if the issues view is still on
 // screen, show their issues from the cache, and load them when they are
-// older than refresh_seconds or not in it. Nothing when you went to another
-// tab meanwhile: the lookup of that tab does it.
+// older than refresh_seconds or not in it, or when you pressed `r` during
+// the lookup. Nothing when you went to another tab meanwhile: the lookup of
+// that tab does it.
 async function issuesOfTab(s, windowId) {
   const latest = await syncTabRepos(windowId, s);
-  if (latest && s.view === issueView) return refreshIfStale(s);
+  if (!latest || s.view !== issueView) return;
+  return loadOf(s, issueView).asked ? refresh(s) : refreshIfStale(s);
 }
 
 // The time on the clock of pane state `s`, in milliseconds.
@@ -2644,10 +2649,12 @@ function nowOf(s) {
 
 // The load status of `view` in pane state `s`: whether its data loaded,
 // is loading, or failed with `error`, and when it last loaded. `again` asks
-// for another load when the one that runs ends.
+// for another load when the one that runs ends. `asked` is an `r`: the
+// issues view, which cannot load while it looks up the tab's repositories,
+// loads when the lookup ends while it is set, and clears it when it loads.
 function loadOf(s, view = s.view) {
   s.loads ??= {};
-  s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false };
+  s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false, asked: false };
   return s.loads[view.name];
 }
 
@@ -3533,6 +3540,7 @@ function onKey(key, quit, s = ui) {
     case "o":
       return openSelected(s);
     case "r":
+      loadOf(s).asked = true;
       return refresh(s);
     case "h":
     case "?":
