@@ -2202,9 +2202,10 @@ async function tabFor(pr) {
 }
 
 // The PR of the list in pane state `s` that the tab `windowId` works on
-// (without an ID, the tab you are in), or null. The selected PR stays when the tab works on it, as it does
-// when you went there with a click. Otherwise the PR of the focused pane
-// comes first, then the PR of an agent, then the PR of any pane.
+// (without an ID, the tab you are in), or null. The selected PR stays when
+// the tab works on it, as it does when you went there with a click.
+// Otherwise the PR of the focused pane comes first, then the PR of an agent,
+// then the PR of any pane.
 async function prOfTab(windowId, s = ui) {
   const snap = await rex.snapshot();
   const id = windowId || (await ownSessionIn(snap))?.active_window_id;
@@ -2671,9 +2672,10 @@ function nowOf(s) {
 
 // The load status of `view` in pane state `s`: whether its data loaded,
 // is loading, or failed with `error`, and when it last loaded. `again` asks
-// for another load when the one that runs ends. `asked` is an `r`: the
-// issues view, which cannot load while it looks up the tab's repositories,
-// loads when the lookup ends while it is set, and clears it when it loads.
+// for another load when the one that runs ends. `asked` says that you
+// pressed `r`: the issues view cannot load while it looks up the tab's
+// repositories, so it loads when the lookup ends while `asked` is set, and
+// clears it when it loads.
 function loadOf(s, view = s.view) {
   s.loads ??= {};
   s.loads[view.name] ??= { loaded: false, loading: false, error: "", fetchedAt: 0, again: false, asked: false };
