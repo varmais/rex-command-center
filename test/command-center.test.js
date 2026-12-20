@@ -3473,7 +3473,7 @@ function notifyPane(t, { config = "notify_agents = true", searches, rex, state =
   const bridge = memoryBridge({ sessions, panes: { a, sh: { process: { foreground: { pid: 8, name: "zsh", argv0: "-zsh", cwd } } } } });
   const results = [...searches];
   const github = { ...cc.githubDemo(), search: async () => results.shift() };
-  cc.usePorts({ github, rex: rex || portOf(bridge) });
+  cc.usePorts({ github, rex: rex || portOf(bridge, { onPane: (p) => cc.onPaneChanged(p, s) }) });
   const s = issuePane({ view: cc.prView, tabRepos: null });
   t.after(() => [s.refreshTimer, s.flashTimer, s.expiryTimer].forEach(clearTimeout));
   t.after(() => s.notifier?.reset());
@@ -3647,4 +3647,68 @@ test("with merged_minutes = 0, a merge is told once to the agent on it, and the 
   assert.deepEqual(pasted(bridge), [MERGED_42]);
   assert.deepEqual(s.items, []);
   assert.ok(gh.calls.every((args) => searchVars(args).withMerged === "true"));
+});
+
+// ---------------------------------------------------------------------------
+// Status changes that the bridge passes on
+// ---------------------------------------------------------------------------
+
+test("the port passes on a pane's status and process changes, and nothing else", async () => {
+  const bridge = memoryBridge();
+  const changed = [];
+  portOf(bridge, { onPane: (p) => changed.push(p) });
+  await bridge.emit({ type: "program_status_changed", session_id: "s1", block_id: "a" });
+  await bridge.emit({ type: "process_changed", session_id: "s1", block_id: "b" });
+  await bridge.emit({ type: "session_view_changed", session_id: "s1" });
+  assert.deepEqual(changed, [
+    { session_id: "s1", block_id: "a" },
+    { session_id: "s1", block_id: "b" },
+  ]);
+});
+
+test("a status change of a pane with a waiting message tries only that pane, with no snapshot", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false })), onBranch(agentPane("b", { idle: false }))];
+  const { notifier, bridge, asked } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  const snapshots = asked();
+  looks[0].pane.idle = true;
+  looks[1].pane.idle = true;
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.equal(asked(), snapshots, "no snapshot");
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), true, "b still waits");
+});
+
+test("a process change that shows the agent exited drops its waiting messages", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  Object.assign(looks[0].pane, { agent: "", pid: 100 });
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, ["Dropped a message for acme/web#42 merged: its agent exited"]);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), false);
+});
+
+test("a status change of a pane with no waiting message looks at nothing", async () => {
+  let looked = 0;
+  const { notifier } = notifierOf([onBranch(agentPane("a"))], { look: async () => (looked++, null) });
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.equal(looked, 0);
+});
+
+test("through the bridge, an agent that turns idle gets its waiting message at once, without a refresh or a tab switch", async (t) => {
+  const { bridge, refresh, a } = notifyPane(t, { state: "working", searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.deepEqual(bridge.changes, []);
+  a.program_status.records[0].state = "idle";
+  await bridge.emit({ type: "program_status_changed", session_id: "s1", block_id: "a" });
+  await until(() => pasted(bridge).length, "the waiting message");
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
 });

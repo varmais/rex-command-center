@@ -231,11 +231,11 @@ These rules decide which panes are told:
 
 A message for an agent that is not idle, or whose pane you are in, waits:
 the PR's row has the 📨 mark while it does. The list tries again at each
-refresh and when you go to another tab. It looks at
-the agent again right before it types, so a message never goes into an agent
-that just started to wait on a question. An agent gets one message at a
-time: after the Enter it works, and the next message waits until it is idle
-again.
+refresh, when you go to another tab, and as soon as Rex says that the
+agent's status or program changed. It looks at the agent again right before
+it types, so a message never goes into an agent that just started to wait on
+a question. An agent gets one message at a time: after the Enter it works,
+and the next message waits until it is idle again.
 
 A waiting message is dropped, with a line on the message line, when:
 

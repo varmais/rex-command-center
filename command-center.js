@@ -97,7 +97,7 @@ function useSettings(s) {
   ({ bold, dim, red, yellow, inverse, label } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
-  rex = rexFor(s, { store, follow: () => following(ui), onTab: (id) => onTab(id), onChange: () => draw() });
+  rex = rexFor(s, { store, follow: () => following(ui), onTab: (id) => onTab(id), onPane: (pane) => onPaneChanged(pane), onChange: () => draw() });
 }
 
 // Put other ports in place of those of the settings: { github, rex }, each
@@ -1668,6 +1668,9 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 // It also follows you: on a tab switch it moves the list to the right edge
 // of the new tab, at the width you gave it, gives the focus back, and calls
 // `onTab(windowId)`. And it takes you out of a tab where the list is alone.
+// When the Program Status or the program of a pane changes, it calls
+// `onPane({ session_id, block_id })`: a bridge older than that change says
+// nothing, and the snapshots alone show it.
 //
 // Two adapters: rexPort reaches Rex through a bridge, and noRex answers with
 // no tabs, no following, no width and no session. A Rex call that fails or
@@ -1684,7 +1687,7 @@ const LEAVE_COOLDOWN_MS = 1000;
 // `bridge` is a bridge connection, or an in-memory bridge in the tests.
 // `follow()` says whether the list follows you now: the config can change
 // while the list runs.
-function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, timers = globalThis }) {
+function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, onPane = () => {}, timers = globalThis }) {
   const call = (method, params) => bridge.call(method, params);
   // Rex events are handled one at a time, in order, as a Rex script would.
   let queue = Promise.resolve();
@@ -1765,6 +1768,7 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
 
   bridge.subscribe((ev) => {
     if (ev.type === "active_window_changed") return inTurn(() => onTabSwitch(ev));
+    if (ev.type === "program_status_changed" || ev.type === "process_changed") return onPane({ session_id: ev.session_id, block_id: ev.block_id });
     if (ev.type === "session_view_changed" && follow()) {
       // A burst of changes: look one time, after the burst.
       timers.clearTimeout(pending);
@@ -2096,10 +2100,10 @@ function noRex({ tabRepos } = {}) {
 // must not touch your tabs, and outside a Rex pane; else the port through a
 // bridge in the session of the list. `onChange()` runs when the Rex features
 // turn off.
-function rexFor(s, { store, follow, onTab, onChange, start = startBridge(s) }) {
+function rexFor(s, { store, follow, onTab, onPane, onChange, start = startBridge(s) }) {
   if (s.demo) return noRex({ tabRepos: DEMO_TAB_REPOS });
   if (!s.ownPane) return noRex();
-  return rexPort({ bridge: bridgeConnection({ start, onChange }), ownPane: s.ownPane, store, follow, onTab });
+  return rexPort({ bridge: bridgeConnection({ start, onChange }), ownPane: s.ownPane, store, follow, onTab, onPane });
 }
 
 // A list from Rex. Lua has one kind of table, so an empty list comes through
@@ -2412,6 +2416,12 @@ function tellAgents(s) {
   return s.notifier.refresh([...s.prs, ...(s.unlisted || [])]);
 }
 
+// The status or the program of the pane { session_id, block_id } changed:
+// a message that waits for its agent may go out, or be dropped, now.
+function onPaneChanged(pane, s = ui) {
+  return s.notifier?.paneChanged(pane);
+}
+
 // The agent panes of the list's session, with their checkouts. Only agents:
 // a shell's checkout is not looked at.
 async function agentPanes() {
@@ -2437,6 +2447,9 @@ const PENDING_MS = 30 * 60000;
 //                  It also tries the pending messages again.
 //   retry()        tries the pending messages again; → a promise that ends
 //                  when that is done
+//   paneChanged(pane)  tries the pending messages of the pane { session_id,
+//                  block_id } again, with no snapshot: its status or its
+//                  program changed
 //   pending(url)   → whether a message for the PR with `url` waits
 //   reset()        forgets the PRs and the pending messages: notify_agents
 //                  turned off
@@ -2547,6 +2560,9 @@ function agentNotifier({ panes, look, tell, say, changed = () => {}, timers = gl
     },
     retry() {
       return queue.length ? inTurn(() => deliver()) : sending;
+    },
+    paneChanged(pane) {
+      return queue.some((e) => samePane(e.pane, pane)) ? inTurn(() => deliver(pane)) : sending;
     },
     pending: (url) => queue.some((e) => e.m.pr.url === url),
     reset() {
@@ -4066,6 +4082,7 @@ if (require.main === module) {
     noRex,
     agentIdle,
     agentNotifier,
+    onPaneChanged,
     rexFor,
     openList,
     panesOf,
