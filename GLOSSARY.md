@@ -20,7 +20,7 @@ A pane with the list's label that Rex brought back as a shell after a restart; i
 _Avoid_: dead list, stale pane
 
 **Following**:
-The list moving to the right edge of the tab you go to, at the width you gave it.
+The list moving to the right edge of the tab you go to, at the width you gave it. Off by default; `F` turns it on and off, and the list remembers the choice, which wins over the config's `follow`.
 
 **Bridge**:
 The Rex script that the list keeps running: it passes Rex events to the list and Rex calls from it, and decides nothing.
@@ -53,3 +53,17 @@ _Avoid_: query (that is the PR search of the config)
 **Issues cache**:
 The issues of each repository that the issues view loaded, with when they loaded, kept while the list runs. A tab shows its repositories' issues from it at once, and loads them again only when one is missing or older than `refresh_seconds`.
 _Avoid_: issue store (the store is what the list saves between runs)
+
+## Agents
+
+**Agent pane**:
+A pane whose program is an agent (Claude Code, Codex, Antigravity and others), known by its Program Status app or else by the name of its program.
+_Avoid_: agent tab, agent session
+
+**Agent message**:
+The one line, a fact about a PR and its URL, that the list types into an idle agent pane that works on the PR, followed by Enter, when `notify_agents` is on.
+_Avoid_: notification (that is the human's), prompt, nudge
+
+**Pending message**:
+An agent message that waits, for at most 30 minutes, for its agent to be idle and for you to leave its pane. Its PR's row has the 📨 mark. It is dropped when its pane closes, its agent exits or the 30 minutes pass.
+_Avoid_: queued notification, held prompt

@@ -75,6 +75,7 @@ These keys work in the list:
 | `PgUp` `PgDn`, `g` `G` | Move one page, to the top, or to the bottom. |
 | `⏎`, `o` | Open the selected PR in your browser. |
 | `r` | Refresh now. |
+| `F` | [Follow you](#it-follows-you) from tab to tab, or stay in the tab the list is in now. |
 | `m` | Merge the selected PR. The list asks for the method first. |
 | `M` | [Merge as admin](#admin-merge), past the rules of the base branch, when GitHub lets you. The list asks first, in red. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
@@ -82,7 +83,7 @@ These keys work in the list:
 | `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
 | `/` | In the issues list: [search](#search-the-issues) the titles and numbers of the issues. |
 | `l` | In the issues list: [filter by labels](#filter-by-labels). |
-| `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
+| `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh, following and config file). `↑` `↓` scroll it, and any other key closes it. |
 | `q`, `Esc` | Close the list. Rex closes its pane. In the issues list, `Esc` first clears the search, if there is one. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
@@ -97,27 +98,46 @@ To print the list one time, without the pane, run this command:
 
 ## It follows you
 
+The list stays in the tab where you opened it. Press `F` to make it follow
+you, and `F` again to keep it in the tab it is in now. While it follows you,
+the header says so:
+
+```text
+ Pull requests 3 · following
+```
+
 A Rex pane is in one tab, and no pane shows in all tabs. Floating panes also
-belong to one tab. So the list follows you. When you go to another tab of its
-session, the list moves to the right edge of that tab, at the width that it
-had. Resize the list one time, and it keeps that width in each tab. The
-program of the list does not stop during the move, so nothing loads again.
+belong to one tab. So to stay in view, the list follows you. When `F` turns
+following on, the list moves to the tab you are in at once. When you go to
+another tab of its session, the list moves to the right edge of that tab, at
+the width that it had. Resize the list one time, and it keeps that width in
+each tab. The program of the list does not stop during the move, so nothing
+loads again.
 
 The move comes some milliseconds after you switch tabs in the tab bar. So for
 a short time, you can see the new tab without the list. When you click a PR in
 the list, the list moves into the tab of the PR first, and then Rex shows that
-tab. So you do not see that tab without the list.
+tab. So you do not see that tab without the list. When the list does not
+follow you, a click on a PR still shows its tab, and the list stays where it
+is.
 
-When the last of your panes in a tab exits, the list is alone in that tab.
-Rex closes a tab when its last pane closes, but the list keeps the tab open.
-So the list takes you to the tab you were in before. The list follows you, and
-Rex closes the empty tab. This is what Rex does without the list.
+While the list follows you, and the last of your panes in a tab exits, the
+list is alone in that tab. Rex closes a tab when its last pane closes, but
+the list keeps the tab open. So the list takes you to the tab you were in
+before. The list follows you, and Rex closes the empty tab. This is what Rex
+does without the list.
 
 The list follows you only in its own session. If you go to another session,
 the list stays in its tab.
 
-Set `follow = false` to keep the list in the tab where you opened it. A
-change of `follow` applies at the next refresh, without a new list.
+The list remembers your choice of `F` in
+`~/.local/state/rex/command-center/follow.json`, next to `scope.json`, so a new
+list starts the same way. Until you first press `F`, `follow` in the
+[configuration](#configuration) decides: set `follow = true` to have the list
+follow you from the start; a change of `follow` applies at the next refresh,
+without a new list. Once you have pressed `F`, your choice wins over
+`follow`. Without the bridge (see below), in demo mode or outside Rex, the
+list cannot follow you, and `F` says so.
 
 ### Without nc
 
@@ -161,6 +181,77 @@ These rules find the tab of a PR:
 
 A click goes to a tab in another session only through the Rex app that shows
 the list. If no Rex app shows the list, a click does not change other sessions.
+
+## Agent messages
+
+Your agents (Claude Code, Codex, Antigravity and others) work on PR branches
+in Rex tabs. With `notify_agents = true` in the configuration, the list tells
+them what happened to their PRs, so that an agent does not keep working on a
+branch that merged. It is off by default: nothing is typed into a pane unless
+you turn it on.
+
+When one of your PRs (the `query` section, not the PRs that wait for your
+review) merges, or gets merge conflicts with its base, the list types one line
+into each agent pane that works on the PR, and presses Enter:
+
+```text
+[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42
+[command-center] PR acme/web#42 has merge conflicts with main. https://github.com/acme/web/pull/42
+```
+
+A PR has merge conflicts when it has the 🔀 mark in the list. While GitHub
+still calculates whether a PR can merge, the list keeps what it knew.
+
+The line holds only the fact and the URL of the PR, no title and no
+instruction. Your agent and your own instructions decide what to do with it.
+The message line of the list says what it sent, for example `Told 2 agents:
+acme/web#42 merged`.
+
+These rules decide which panes are told:
+
+- **Agents only.** A pane is an agent pane when the list marks it as one for
+  the tabs of PRs: by its Program Status (OSC 7501) app, or else by the name
+  of its program. Shells, editors and test runners are never typed into.
+- **On the PR.** The pane's checkout works on the PR, by the same rules that
+  find the tab of a PR (see [PRs and their tabs](#prs-and-their-tabs)). Every
+  agent pane on the PR is told.
+- **In the list's own session.** Agents in other Rex sessions are not told.
+- **Idle.** The agent reports over OSC 7501 that it is idle or done, and the
+  report is from the program that runs in the pane now. An agent that works,
+  waits on a question or a permission, or reports an error is not told: an
+  Enter would answer its question. Claude Code and Antigravity report their
+  state. Codex reports nothing by itself, so it is never idle.
+- **Not the pane you are in.** The focused pane of the tab you are in is not
+  told, so a prompt you are writing is not sent.
+- **Once.** Each merge is told once. A conflict is told once, and again only
+  after a refresh found the PR without conflicts and a later one found new
+  ones. The first refresh after the list starts only records where your PRs
+  are, so a restart repeats nothing, and a conflict that a PR already had is
+  not told.
+
+A message for an agent that is not idle, or whose pane you are in, waits:
+the PR's row has the 📨 mark while it does. The list tries again at each
+refresh, when you go to another tab, and as soon as Rex says that the
+agent's status or program changed. It looks at the agent again right before
+it types, so a message never goes into an agent that just started to wait on
+a question. An agent gets one message at a time: after the Enter it works,
+and the next message waits until it is idle again.
+
+A waiting message is dropped, with a line on the message line, when:
+
+- its pane closes,
+- its agent exits: another program is in front of the pane, or the program
+  there is no agent,
+- 30 minutes pass after the event. A message that arrives later says
+  something stale, and an agent that reports no status would wait forever.
+
+Waiting messages are kept only while the list runs. Turning `notify_agents`
+off drops them.
+
+Merges are told also with `merged_minutes = 0`. Then the list still searches
+for the PRs that merged in the last two refreshes (`2 × refresh_seconds`), to
+tell their agents, but does not show them. With `notify_agents` off,
+`merged_minutes = 0` does no merged search, as before.
 
 ## This repo or all
 
@@ -386,6 +477,7 @@ column that no PR uses.
 | 🔀 | The PR has merge conflicts. This mark replaces the CI mark. |
 | 💬 | The PR has review threads that nobody resolved. |
 | 🟣 | The PR merged in the last five minutes, or in the time that `merged_minutes` sets. |
+| 📨 | A message for an agent that works on the PR waits for the agent to be idle. See [Agent messages](#agent-messages). |
 
 Draft PRs are dim. Set `show_drafts = false` to remove them. The column on the
 right shows when each PR changed last.
@@ -420,9 +512,10 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `show_drafts` | `true` | Show draft PRs (dim). `false` removes them. |
 | `merged_minutes` | `5` | Also show the PRs that merged in the last this many minutes (🟣). `0` shows only open PRs. |
 | `refresh_seconds` | `120` | How often the list refreshes by itself. The minimum is 30. |
-| `follow` | `true` | Move the list to the tab you go to. `false` keeps it in its tab. |
+| `follow` | `false` | `true` moves the list to the tab you go to; `false` keeps it in its tab. Only until you first press `F`: then your choice wins. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
 | `merge_method` | `"squash"` | The merge method that `m` offers first: `"squash"`, `"merge"` or `"rebase"`. |
+| `notify_agents` | `false` | Type a line into the idle agents that work on your PR when it merges or gets merge conflicts. See [Agent messages](#agent-messages). |
 
 `query` takes anything that the GitHub search box takes:
 
@@ -548,7 +641,7 @@ shows without a new list. The file is `rex/command-center.toml` in
 ## Differences from herdr-command-center
 
 - herdr has Spaces. Rex has tabs in sessions. So a click goes to a tab, and
-  the list follows you from tab to tab in its session.
+  with `F` the list follows you from tab to tab in its session.
 - herdr plugins have hooks for focus events. Rex has Lua scripts that get
   events. So the list runs its own script while it runs. You do not need a
   hook or a lock file.

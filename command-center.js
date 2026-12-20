@@ -9,8 +9,9 @@
 // of the tab you are in instead.
 //
 // This is the Rex version of herdr-command-center. herdr has Spaces. Rex has
-// tabs, so the list goes to the tab that works on a PR, and it follows you
-// from tab to tab. In the Rex API, a tab is a window and a pane is a block.
+// tabs, so the list goes to the tab that works on a PR, and with `F` it
+// follows you from tab to tab. In the Rex API, a tab is a window and a pane
+// is a block.
 //
 //   node command-center.js           run the list (in a Rex pane)
 //   node command-center.js --open    open the list, or focus it if it is open
@@ -96,7 +97,7 @@ function useSettings(s) {
   ({ bold, dim, red, yellow, inverse, label } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
-  rex = rexFor(s, { store, follow: () => ui.cfg.follow, onTab: (id) => onTab(id), onChange: () => draw() });
+  rex = rexFor(s, { store, follow: () => following(ui), onTab: (id) => onTab(id), onPane: (pane) => onPaneChanged(pane), onChange: () => draw() });
 }
 
 // Put other ports in place of those of the settings: { github, rex }, each
@@ -108,7 +109,8 @@ function usePorts(ports) {
 // ---------------------------------------------------------------------------
 // Store
 //
-// What the list remembers between runs: the scope, the view and the width.
+// What the list remembers between runs: the scope, the view, whether it
+// follows you, and the width.
 // Each value is a JSON file of its own in the state folder, as
 // { name: value }.
 // ---------------------------------------------------------------------------
@@ -163,8 +165,13 @@ const DEFAULTS = {
   // How often the list refreshes by itself. `r` refreshes on demand.
   refresh_seconds: 120,
   // Move the list to the tab you go to, so it is always in view. false
-  // leaves it where you opened it.
-  follow: true,
+  // leaves it where you opened it. Only the start value: once you press `F`,
+  // the list remembers your choice, and that wins.
+  follow: false,
+  // Tell the agents that work on your PRs when a PR merges or gets merge
+  // conflicts: the list types a line into their panes. See "Agent
+  // messages" in the README.
+  notify_agents: false,
 };
 
 // Remove a trailing `# comment`, but not a `#` in a quoted value.
@@ -227,7 +234,9 @@ function makeConfig(user) {
   cfg.merged_minutes = minutes >= 0 ? minutes : DEFAULTS.merged_minutes;
   delete cfg.merged_hours;
   cfg.refresh_seconds = Math.max(30, Number(cfg.refresh_seconds) || DEFAULTS.refresh_seconds);
-  cfg.follow = cfg.follow !== false;
+  cfg.follow = cfg.follow === true;
+  // Only a real true turns it on: it types into your agents.
+  cfg.notify_agents = cfg.notify_agents === true;
   return cfg;
 }
 
@@ -295,6 +304,9 @@ const COMMENTS_MARK = "💬";
 // The only mark of a merged PR: its checks, conflicts and reviews do not
 // matter any more.
 const MERGED_MARK = "🟣";
+// A message for an agent that works on the PR waits for the agent to be
+// idle: see agentNotifier.
+const PENDING_MARK = "📨";
 
 function prMarks(pr) {
   if (pr.state === "MERGED") return { review: "", ci: MERGED_MARK, comments: "" };
@@ -303,6 +315,12 @@ function prMarks(pr) {
     ci: hasConflicts(pr) ? CONFLICT_MARK : CI_MARKS[pr.ci] || "",
     comments: pr.comments > 0 ? COMMENTS_MARK : "",
   };
+}
+
+// The marks of a PR's row: prMarks, and the pending mark, which a merged PR
+// can have too.
+function rowMarks(pr, pending = () => false) {
+  return { ...prMarks(pr), pending: pending(pr.url) ? PENDING_MARK : "" };
 }
 
 // Conclusions and commit-status states that mean that a check did not pass.
@@ -439,9 +457,13 @@ function reviewQuery(cfg) {
 
 // The search for the PRs that merged recently: `query`, with "merged in the
 // last `merged_minutes`" in place of "open". "" when merged PRs are off.
+// With merged PRs off and notify_agents on, it looks back two refreshes, so
+// that a PR that merged since the last refresh is still told to its agents:
+// see unlistedMerged.
 function mergedQuery(cfg, now = Date.now()) {
-  if (!cfg.merged_minutes) return "";
-  const since = new Date(now - cfg.merged_minutes * 60000).toISOString().replace(/\.\d+Z$/, "Z");
+  const minutes = cfg.merged_minutes || (cfg.notify_agents ? (2 * cfg.refresh_seconds) / 60 : 0);
+  if (!minutes) return "";
+  const since = new Date(now - minutes * 60000).toISOString().replace(/\.\d+Z$/, "Z");
   const query = cfg.query
     .replace(/(^|\s)(is|state):open(?=\s|$)/g, " ")
     .replace(/\s+/g, " ")
@@ -469,6 +491,12 @@ function nextExpiry(prs, cfg, now = Date.now()) {
   return times.length ? Math.min(...times) : 0;
 }
 
+// Whether the merged search finds PRs that the list does not show, only for
+// agent messages: merged PRs are off, and notify_agents is on.
+function unlistedMerged(cfg) {
+  return !cfg.merged_minutes && cfg.notify_agents;
+}
+
 // The PRs of the two searches as one list. A query that finds merged PRs
 // already finds them in both searches: each PR shows one time. The merged PRs
 // go in among the open PRs, newest first. A query with its own `sort:` keeps
@@ -476,13 +504,18 @@ function nextExpiry(prs, cfg, now = Date.now()) {
 //
 // The PRs that wait for your review come first, in their own section. A PR
 // that both searches find shows there, because it waits for you.
+//
+// With merged PRs off, the merged PRs that the search found for agent
+// messages are not in the list: → { prs, unlisted }.
 function combinePrs(data, cfg) {
   const byUrl = new Map();
   const add = (nodes, section) => {
     for (const node of nodes) if (node?.number && !byUrl.has(node.url)) byUrl.set(node.url, toPr(node, section));
   };
   add(data?.review?.nodes || [], "review");
-  add([...(data?.open?.nodes || []), ...(data?.merged?.nodes || [])], "mine");
+  const merged = data?.merged?.nodes || [];
+  add([...(data?.open?.nodes || []), ...(unlistedMerged(cfg) ? [] : merged)], "mine");
+  const unlisted = unlistedMerged(cfg) ? merged.filter((n) => n?.number && !byUrl.has(n.url)).map((n) => toPr(n, "mine")) : [];
   const viewer = String(data?.viewer?.login || "").toLowerCase();
   const prs = [...byUrl.values()];
   for (const pr of prs) pr.byOther = !!viewer && pr.author.toLowerCase() !== viewer;
@@ -491,15 +524,16 @@ function combinePrs(data, cfg) {
   const mine = prs.filter((pr) => pr.section === "mine");
   if (!/\bsort:/.test(cfg.review_query || "")) review.sort(newest);
   if (!/\bsort:/.test(cfg.query)) mine.sort(newest);
-  return [...review, ...mine];
+  return { prs: [...review, ...mine], unlisted };
 }
 
 // How many PRs the searches found that the list does not show: each search
 // returns its first 50. Not exact when two searches find one PR, so the header
-// says "more", not a total.
-function hiddenCount(data) {
+// says "more", not a total. A merged search only for agent messages lists
+// nothing, so it hides nothing.
+function hiddenCount(data, cfg) {
   let hidden = 0;
-  for (const s of [data?.open, data?.merged, data?.review]) {
+  for (const s of [data?.open, unlistedMerged(cfg) ? null : data?.merged, data?.review]) {
     if (s) hidden += Math.max(0, (Number(s.issueCount) || 0) - (s.nodes || []).length);
   }
   return hidden;
@@ -829,7 +863,7 @@ async function searchWith(runGh, cfg, now) {
   }
   if (body.errors?.length) throw new Error(oneLine(body.errors[0].message));
   if (r.error) throw new Error(ghError(r));
-  return { prs: combinePrs(body.data, cfg), hidden: hiddenCount(body.data) };
+  return { ...combinePrs(body.data, cfg), hidden: hiddenCount(body.data, cfg) };
 }
 
 // PRs grouped by section and repository, in the order that the search gave
@@ -1083,12 +1117,14 @@ function placeSelection(items, selectedUrl, selected) {
 
 // The same for all rows, so that the columns line up: the mark columns that
 // a PR uses (a column that no PR uses is left out), the width of the widest
-// #number, and of the widest author of a PR by someone else.
-function columns(prs, w) {
-  const marks = prs.map(prMarks);
+// #number, and of the widest author of a PR by someone else. `pending(url)`
+// says whether a message for the PR waits for an agent.
+function columns(prs, w, pending = () => false) {
+  const marks = prs.map((pr) => rowMarks(pr, pending));
   const authors = prs.filter((pr) => pr.byOther).map((pr) => width(`@${pr.author}`));
   return {
-    slots: ["review", "ci", "comments"].filter((k) => marks.some((m) => m[k])),
+    pending,
+    slots: ["review", "ci", "comments", "pending"].filter((k) => marks.some((m) => m[k])),
     numWidth: Math.max(0, ...prs.map((pr) => width(`#${pr.number}`))),
     age: w >= MIN_WIDTH_FOR_AGE,
     author: w >= MIN_WIDTH_FOR_AUTHOR && authors.length ? Math.min(AUTHOR_MAX, Math.max(...authors)) : 0,
@@ -1160,7 +1196,7 @@ function repoLine(line, w) {
 
 //   📝 ✅ 💬 #1290 feat(dashboard): add a weekly usage chart     1h
 function prLine(pr, cols, w, selected) {
-  const m = prMarks(pr);
+  const m = rowMarks(pr, cols.pending);
   const marks = cols.slots.map((k) => pad(m[k], 2)).join(" ");
   const lead = `  ${marks}${marks ? " " : ""}`;
   const num = pad(`#${pr.number}`, cols.numWidth);
@@ -1608,22 +1644,33 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 //   ownSession()        → the session of the list, or ""
 //   showTab(tab)        shows { session_id, window_id }; → whether it did
 //   noteWidth()         remembers the width of the list in the store
+//   tell(pane, text)    types `text` into the terminal pane { session_id,
+//                       block_id } and presses Enter; → whether it did
+//   look(pane)          → that pane as the snapshot has it, looked at now;
+//                       null when it is gone, undefined when Rex cannot say
 //   snapshot()          → every session, tab and pane: { host_id, sessions:
 //                       [{ session_id, label, active_window_id, windows:
 //                       [{ window_id, label, number, focused_block_id,
 //                       zoomed_block_id, blocks: [{ block_id, label, layer,
 //                       rect, terminal, host_id, and for a terminal cwd, pid,
-//                       agent, agent_pid, title, columns }] }] }] }
+//                       agent, agent_pid, idle, title, columns }] }] }] }
 //   open(beside, pane)  goes to the list when it runs, or else opens it as
 //                       `pane` ({ command, cwd, env }) at the right edge of
 //                       the tab of the pane `beside` (or of the pane you
 //                       are in) and closes the husks; → "" or why not
+//   followChanged()     following turned on or off: when it is on now, moves
+//                       the list into the tab you are in now
+//   canFollow           whether the list can follow you: not in no-Rex, nor
+//                       when the bridge cannot run
 //   off                 why the Rex features are off, or ""
 //   tabRepos            in demo mode, the made-up repositories of every tab
 //
 // It also follows you: on a tab switch it moves the list to the right edge
 // of the new tab, at the width you gave it, gives the focus back, and calls
 // `onTab(windowId)`. And it takes you out of a tab where the list is alone.
+// When the Program Status or the program of a pane changes, it calls
+// `onPane({ session_id, block_id })`: a bridge older than that change says
+// nothing, and the snapshots alone show it.
 //
 // Two adapters: rexPort reaches Rex through a bridge, and noRex answers with
 // no tabs, no following, no width and no session. A Rex call that fails or
@@ -1640,7 +1687,7 @@ const LEAVE_COOLDOWN_MS = 1000;
 // `bridge` is a bridge connection, or an in-memory bridge in the tests.
 // `follow()` says whether the list follows you now: the config can change
 // while the list runs.
-function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, timers = globalThis }) {
+function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}, onPane = () => {}, timers = globalThis }) {
   const call = (method, params) => bridge.call(method, params);
   // Rex events are handled one at a time, in order, as a Rex script would.
   let queue = Promise.resolve();
@@ -1721,6 +1768,7 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
 
   bridge.subscribe((ev) => {
     if (ev.type === "active_window_changed") return inTurn(() => onTabSwitch(ev));
+    if (ev.type === "program_status_changed" || ev.type === "process_changed") return onPane({ session_id: ev.session_id, block_id: ev.block_id });
     if (ev.type === "session_view_changed" && follow()) {
       // A burst of changes: look one time, after the burst.
       timers.clearTimeout(pending);
@@ -1766,6 +1814,17 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
       args: { session_id: tab.session_id, window_id: tab.window_id },
     });
     return true;
+  }
+
+  // Following just turned on: the list goes to the tab you are in, as on a
+  // tab switch, so you need not switch tabs to see it. Turned off, the list
+  // stays where it is.
+  async function followChanged() {
+    if (!follow()) return;
+    const own = await ownSession();
+    if (!own) return;
+    const { mine, active } = await where(own);
+    if (mine && active && mine !== active) await moveInto(own, mine, active);
   }
 
   // The width of the list when it shares its tab, and its tab is not zoomed.
@@ -1861,7 +1920,9 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     const windows = listOf(view?.windows).map(async (w, i) => {
       const blocks = listOf(w.layers).flatMap((layer) => {
         const where = rectsOf(layer.layout);
-        return listOf(layer.blocks).map((b) => blockOf(s.session_id, b, layer.kind, where.get(b.block_id)));
+        // The pane you are in: the focused pane of the active tab.
+        const here = (b) => w.window_id === view?.active_window_id && w.focused_block_id === b.block_id;
+        return listOf(layer.blocks).map((b) => blockOf(s.session_id, b, layer.kind, where.get(b.block_id), here(b)));
       });
       return {
         window_id: w.window_id,
@@ -1880,15 +1941,56 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     };
   }
 
-  // A block, and for a terminal its folder, its program and agent, its title
-  // and its width. A call that fails leaves its fields empty.
-  async function blockOf(sessionId, b, layer, rect) {
+  // A block, and for a terminal its folder, its program and agent, whether
+  // the agent is idle (see agentIdle), its title and its width. `here` says
+  // that you are in the pane. A call that fails leaves its fields empty.
+  async function blockOf(sessionId, b, layer, rect, here) {
     const block = { block_id: b.block_id, label: b.label || "", layer, rect, terminal: b.creator_name === TERMINAL, host_id: b.host_id };
     if (!block.terminal) return block;
     const ask = (method) => bridge.blockCall(TERMINAL, method, { session_id: sessionId, block_id: b.block_id }).catch(() => null);
     const [p, status, title, size] = await Promise.all(["process", "program_status", "title", "size"].map(ask));
     const fg = p?.foreground;
-    return { ...block, cwd: fg?.cwd || "", pid: fg?.pid, ...agentOf(fg, status), title: title?.title || "", columns: size?.columns };
+    return {
+      ...block,
+      cwd: fg?.cwd || "",
+      pid: fg?.pid,
+      ...agentOf(fg, status),
+      idle: agentIdle({ foreground: fg, status, focused: here }),
+      title: title?.title || "",
+      columns: size?.columns,
+    };
+  }
+
+  // The terminal `pane` ({ session_id, block_id }) as the snapshot has it,
+  // looked at now, with `session_id`, `window_id` and `focused`; null when
+  // it or its session is gone. Throws when Rex cannot say.
+  async function look(pane) {
+    const view = await call("session.view", { session_id: pane.session_id }).catch(async (err) => {
+      const sessions = listOf((await call("session.list", {}))?.sessions);
+      if (sessions.some((s) => s.session_id === pane.session_id)) throw err;
+      return null;
+    });
+    for (const w of listOf(view?.windows)) {
+      for (const layer of listOf(w.layers)) {
+        const b = listOf(layer.blocks).find((x) => x.block_id === pane.block_id);
+        if (!b) continue;
+        const focused = w.focused_block_id === b.block_id;
+        const here = focused && w.window_id === view?.active_window_id;
+        const block = await blockOf(pane.session_id, b, layer.kind, rectsOf(layer.layout).get(b.block_id), here);
+        return block.terminal ? { ...block, session_id: pane.session_id, window_id: w.window_id, focused } : null;
+      }
+    }
+    return null;
+  }
+
+  // Type `text` into the terminal `pane` ({ session_id, block_id }) and press
+  // Enter: a paste, which Rex wraps in bracketed-paste markers when the
+  // program asked for them, then the Enter key. → whether Rex took both.
+  async function tell(pane, text) {
+    const to = { session_id: pane.session_id, block_id: pane.block_id };
+    await call("block.event", { ...to, event: { type: "paste", payload: { text } } });
+    await call("block.event", { ...to, event: { type: "key", payload: { key: "enter" } } });
+    return true;
   }
 
   // Each answer of the port: what it gives when Rex fails it.
@@ -1899,9 +2001,17 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     get off() {
       return bridge.off;
     },
+    get canFollow() {
+      return !bridge.off;
+    },
     ownSession: safely(ownSession, ""),
+    // In turn with the tab switches, so that it never moves the list at the
+    // same time as one.
+    followChanged: () => inTurn(followChanged),
     showTab: safely(showTab, false),
     noteWidth: safely(noteWidth, undefined),
+    tell: safely(tell, false),
+    look: safely(look, undefined),
     // When Rex cannot be asked, the list is as it is outside Rex.
     snapshot: safely(snapshot, { sessions: [] }),
     open: (beside, pane) => open(beside, pane).catch((err) => `cannot reach Rex: ${err.message}`),
@@ -1909,10 +2019,11 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
 }
 
 // Program names that count as agents.
-const AGENTS = new Set(["claude", "codex", "gemini", "opencode", "aider", "amp", "goose", "cursor-agent", "copilot", "crush", "qwen", "droid", "kiro-cli"]);
+const AGENTS = new Set(["claude", "codex", "gemini", "opencode", "aider", "amp", "goose", "cursor-agent", "copilot", "crush", "qwen", "droid", "kiro-cli", "agy"]);
 
 // Names of apps in Program Status records (OSC 7501), as agent names.
-const AGENT_APPS = { "claude-code": "claude", "codex-cli": "codex", "gemini-cli": "gemini" };
+// Antigravity's app name is the likely one: it was not seen on a live pane.
+const AGENT_APPS = { "claude-code": "claude", "codex-cli": "codex", "gemini-cli": "gemini", "antigravity-cli": "agy" };
 
 // The last part of a path.
 function baseName(path) {
@@ -1939,6 +2050,25 @@ function agentOf(fg, status) {
   return { agent: "", agent_pid: undefined };
 }
 
+// The states of a Program Status record in which an agent waits for a prompt.
+const IDLE_STATES = new Set(["idle", "done"]);
+
+// Whether the list can type into an agent's pane now: the root Program
+// Status record (the one without an `id`: the agent itself, not a subagent)
+// is an agent's, says idle or done, and was reported by the program in front
+// (`foreground`, from the terminal's `process`). A done record can outlive
+// its agent, so the pid must match. Working, blocked, error, no record or a
+// pid that does not match mean "not now": an Enter into a blocked agent
+// would answer its question. So does a pane that you are in (`focused`),
+// where an Enter would send what you were typing.
+function agentIdle({ foreground, status, focused }) {
+  if (focused || !foreground?.pid) return false;
+  const root = listOf(status?.records).find((rec) => !rec.id);
+  const app = root?.effective_app || root?.app;
+  if (!root || !AGENTS.has(AGENT_APPS[app] || app)) return false;
+  return IDLE_STATES.has(root.state) && root.owner?.pid === foreground.pid;
+}
+
 // The rectangle of each block in a layout tree, as fractions of the tab.
 function rectsOf(node, out = new Map()) {
   if (!node || typeof node !== "object") return out;
@@ -1958,10 +2088,14 @@ function noRex({ tabRepos } = {}) {
     start: async () => {},
     stop() {},
     off: "",
+    canFollow: false,
     tabRepos,
     ownSession: async () => "",
+    followChanged: async () => {},
     showTab: async () => false,
     noteWidth: async () => {},
+    tell: async () => false,
+    look: async () => undefined,
     snapshot: async () => ({ sessions: [] }),
   };
 }
@@ -1970,10 +2104,10 @@ function noRex({ tabRepos } = {}) {
 // must not touch your tabs, and outside a Rex pane; else the port through a
 // bridge in the session of the list. `onChange()` runs when the Rex features
 // turn off.
-function rexFor(s, { store, follow, onTab, onChange, start = startBridge(s) }) {
+function rexFor(s, { store, follow, onTab, onPane, onChange, start = startBridge(s) }) {
   if (s.demo) return noRex({ tabRepos: DEMO_TAB_REPOS });
   if (!s.ownPane) return noRex();
-  return rexPort({ bridge: bridgeConnection({ start, onChange }), ownPane: s.ownPane, store, follow, onTab });
+  return rexPort({ bridge: bridgeConnection({ start, onChange }), ownPane: s.ownPane, store, follow, onTab, onPane });
 }
 
 // A list from Rex. Lua has one kind of table, so an empty list comes through
@@ -2258,6 +2392,197 @@ function noteWidth() {
 }
 
 // ---------------------------------------------------------------------------
+// Agent messages
+//
+// With notify_agents on, the list tells the agents that work on your PRs
+// what happened to them: it types one line, the fact and the PR's URL, into
+// each agent pane of its own session whose checkout works on the PR, and
+// presses Enter. Only an idle agent whose pane you are not in is told (see
+// agentIdle). The line holds no PR title, so a title cannot slip
+// instructions to an agent.
+// ---------------------------------------------------------------------------
+
+const MESSAGE_FROM = "[command-center]";
+
+// Tell the agents what changed in the PRs that the search of pane state `s`
+// found, when notify_agents is on. Off, the notifier forgets them, so turning
+// it on starts from a baseline. No-Rex has no panes: nobody is told.
+// → a promise that ends when the messages went out.
+function tellAgents(s) {
+  if (!s.cfg.notify_agents) return s.notifier?.reset();
+  s.notifier ??= agentNotifier({
+    panes: agentPanes,
+    look: (pane) => rex.look(pane),
+    tell: (pane, text) => rex.tell(pane, text),
+    say: (line) => flash(line, s),
+    changed: () => draw(),
+  });
+  return s.notifier.refresh([...s.prs, ...(s.unlisted || [])]);
+}
+
+// The status or the program of the pane { session_id, block_id } changed:
+// a message that waits for its agent may go out, or be dropped, now.
+function onPaneChanged(pane, s = ui) {
+  return s.notifier?.paneChanged(pane);
+}
+
+// The agent panes of the list's session, with their checkouts. Only agents:
+// a shell's checkout is not looked at.
+async function agentPanes() {
+  const snap = await rex.snapshot();
+  const mine = await ownSessionIn(snap);
+  if (!mine) return [];
+  return withCheckouts(panesOf({ ...snap, sessions: [mine] }).filter((p) => p.agent));
+}
+
+// A message waits this long for its agent to be idle, then it is dropped: a
+// message that arrives late says something stale, and an agent that reports
+// no status (Codex without a hook) is never idle.
+const PENDING_MS = 30 * 60000;
+
+// The notifier compares each refresh of your PRs (the `query` section) with
+// the one before it, and tells the agents what changed. A message for an
+// agent that is not idle, or whose pane you are in, waits for it: a pending
+// message.
+//
+//   refresh(prs)   takes the PRs of a refresh; → a promise that ends when
+//                  their messages went out or wait. The first refresh, and
+//                  the first after reset(), only records where the PRs are.
+//                  It also tries the pending messages again.
+//   retry()        tries the pending messages again; → a promise that ends
+//                  when that is done
+//   paneChanged(pane)  tries the pending messages of the pane { session_id,
+//                  block_id } again, with no snapshot: its status or its
+//                  program changed
+//   pending(url)   → whether a message for the PR with `url` waits
+//   reset()        forgets the PRs and the pending messages: notify_agents
+//                  turned off
+//
+// `panes()` → the agent panes of the list's session with their checkouts,
+// as [{ pane, branches, repos }] (see withCheckouts). `look(pane)` → that
+// pane { session_id, block_id } as the snapshot has it, looked at now, null
+// when it is gone, or undefined when Rex cannot say. `tell(pane, text)`
+// types the line through the Rex port, → whether it did. `say(line)` puts a
+// line on the message line, and `changed()` says that a PR's pending mark
+// may have changed. The notifier asks Rex nothing itself.
+function agentNotifier({ panes, look, tell, say, changed = () => {}, timers = globalThis }) {
+  // What each PR was at its last refresh, by URL: { open, conflict }.
+  // `conflict` is undefined while GitHub has not calculated it. null until
+  // the first refresh. A PR that a refresh does not find keeps what it was.
+  let seen = null;
+  // The pending messages, oldest first: { pane, pid, m, timer }. `pid` is
+  // the program in front of the pane when the message was queued: another
+  // one there means that the agent exited.
+  let queue = [];
+  // Rounds of sending go one at a time, in order.
+  let sending = Promise.resolve();
+  const inTurn = (fn) => (sending = sending.then(fn).catch(() => {}));
+
+  // What `pr` is now: a conflict counts only once GitHub has calculated it.
+  // So a conflict is told again only after a refresh that knew it cleared.
+  function stateOf(pr, was) {
+    const known = hasConflicts(pr) || pr.mergeable !== "UNKNOWN";
+    return { open: pr.state === "OPEN", conflict: known ? hasConflicts(pr) : was?.conflict };
+  }
+
+  // What changed for `pr` since the last refresh (`was`, now `is`): a
+  // message, or null.
+  function change(pr, was, is) {
+    const name = `PR ${pr.repo}#${pr.number}`;
+    if (was?.open && pr.state === "MERGED") return { pr, what: "merged", text: `${MESSAGE_FROM} ${name} was merged. ${pr.url}` };
+    if (is.open && is.conflict && was?.conflict === false) {
+      return { pr, what: "has merge conflicts", text: `${MESSAGE_FROM} ${name} has merge conflicts with ${pr.base}. ${pr.url}` };
+    }
+    return null;
+  }
+
+  const samePane = (a, b) => a.session_id === b.session_id && a.block_id === b.block_id;
+  const about = (m) => `${m.pr.repo}#${m.pr.number} ${m.what}`;
+
+  // Take `entry` off the queue: its PR's row may lose the pending mark.
+  function unqueue(entry) {
+    queue = queue.filter((e) => e !== entry);
+    timers.clearTimeout(entry.timer);
+    changed();
+  }
+
+  function drop(entry, why) {
+    if (!queue.includes(entry)) return;
+    unqueue(entry);
+    say(`Dropped a message for ${about(entry.m)}: ${why}`);
+  }
+
+  // Queue each message for each agent pane that works on its PR.
+  async function enqueue(messages) {
+    const looks = await panes();
+    for (const m of messages) {
+      for (const { pane } of looks.filter((l) => l.pane.agent && worksOn(l, m.pr))) {
+        const to = { session_id: pane.session_id, block_id: pane.block_id };
+        const entry = { pane: to, pid: pane.pid, m };
+        entry.timer = timers.setTimeout(() => drop(entry, `its agent was not idle for ${PENDING_MS / 60000} minutes`), PENDING_MS);
+        queue.push(entry);
+      }
+    }
+    changed();
+  }
+
+  // Try the pending messages of each pane (or only of `only`): a pane that
+  // is gone, or whose agent exited, loses them; an idle agent, looked at
+  // right now, gets the oldest one. It gets the next one when it is idle
+  // again: after an Enter it works.
+  async function deliver(only) {
+    const told = new Map();
+    // The oldest message of each pane.
+    const heads = [];
+    for (const e of queue) if (!heads.some((h) => samePane(h.pane, e.pane)) && (!only || samePane(only, e.pane))) heads.push(e);
+    for (const entry of heads) {
+      const fresh = await look(entry.pane);
+      if (fresh === undefined || !queue.includes(entry)) continue;
+      const ofPane = queue.filter((e) => samePane(e.pane, entry.pane));
+      if (fresh === null) ofPane.forEach((e) => drop(e, "its pane closed"));
+      else if (!fresh.agent || fresh.pid !== entry.pid) ofPane.forEach((e) => drop(e, "its agent exited"));
+      else if (fresh.idle) {
+        unqueue(entry);
+        if (await tell(entry.pane, entry.m.text)) told.set(about(entry.m), (told.get(about(entry.m)) || 0) + 1);
+      }
+    }
+    const said = [...told].map(([what, n]) => `Told ${n} agent${n === 1 ? "" : "s"}: ${what}`);
+    if (said.length) say(said.join(". "));
+  }
+
+  return {
+    refresh(prs) {
+      const first = !seen;
+      seen ??= new Map();
+      const messages = [];
+      for (const pr of prs) {
+        if (pr.section !== "mine" || !pr.url) continue;
+        const was = seen.get(pr.url);
+        const is = stateOf(pr, was);
+        const m = !first && change(pr, was, is);
+        if (m) messages.push(m);
+        seen.set(pr.url, is);
+      }
+      if (messages.length) inTurn(() => enqueue(messages));
+      return queue.length || messages.length ? inTurn(() => deliver()) : sending;
+    },
+    retry() {
+      return queue.length ? inTurn(() => deliver()) : sending;
+    },
+    paneChanged(pane) {
+      return queue.some((e) => samePane(e.pane, pane)) ? inTurn(() => deliver(pane)) : sending;
+    },
+    pending: (url) => queue.some((e) => e.m.pr.url === url),
+    reset() {
+      seen = null;
+      for (const e of queue) timers.clearTimeout(e.timer);
+      if (queue.length) changed();
+      queue = [];
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The pane
 //
 // The pane draws and answers keys through its current view (ui.view). The
@@ -2324,6 +2649,9 @@ const ui = {
   // beyond the 50 of each search.
   prs: [],
   hidden: 0,
+  // The merged PRs that the search found only for agent messages: see
+  // unlistedMerged().
+  unlisted: [],
   // The issues view's data: the cache of each repository that it loaded, by
   // its name in tabRepos: { group, fetchedAt }, `group` the port's group of
   // the repository, or null when it has issues off or is not on GitHub.
@@ -2346,6 +2674,9 @@ const ui = {
   // Counts the keys and clicks, so a question that waited for GitHub knows
   // whether you did something else meanwhile.
   input: 0,
+  // Your choice of `F`: true follows you, false stays in the tab, and null,
+  // before you first press `F`, leaves it to the config. See following().
+  follow: null,
   // The PR view's scope: "all", or "repo": only the PRs of the repositories
   // of the tab you are in.
   scope: "all",
@@ -2371,6 +2702,8 @@ const ui = {
   refreshTimer: null,
   // Lays the list out again when the next item (a merged PR) leaves it.
   expiryTimer: null,
+  // Tells your agents what happened to their PRs: see tellAgents().
+  notifier: null,
 };
 
 // Resolves once the Rex port can tell where the list is: see runPane().
@@ -2414,7 +2747,9 @@ const prView = {
   },
   show: (s) => refreshIfStale(s),
   async load(s) {
-    ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
+    ({ prs: s.prs, hidden: s.hidden, unlisted: s.unlisted = [] } = await github.search(s.cfg));
+    // The list does not wait for the messages.
+    tellAgents(s);
   },
   // The list starts on the PR of the tab you are in.
   ready(s) {
@@ -2432,7 +2767,7 @@ const prView = {
     return { items: v.ordered, lines: v.lines, selected: v.selected, selectedUrl: v.selectedUrl, nextExpiryAt: v.nextExpiryAt };
   },
   hint: (s) => `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${s.scope === "repo" ? "all" : "this repo"}  i issues  r refresh  q quit`,
-  rows: (lines, s, w) => bodyLines(lines, columns(s.items, w), w, s.selected),
+  rows: (lines, s, w) => bodyLines(lines, columns(s.items, w, (url) => !!s.notifier?.pending(url)), w, s.selected),
   empty(s, w) {
     const { loaded, error } = loadOf(s, prView);
     if (!loaded && !error) return [`  ${dim("Loading pull requests…")}`];
@@ -2804,11 +3139,16 @@ function staleIn(s) {
   return fetchedAt ? Math.max(0, fetchedAt + s.cfg.refresh_seconds * 1000 - nowOf(s)) : 0;
 }
 
-// The top line: the view's title, count and note on the left, and on the
-// right whether the data is loading, failed or how old it is.
+// What the header adds while the list follows you.
+const FOLLOW_MARK = " · following";
+
+// The top line: the view's title, count and note, and whether the list
+// follows you, on the left; on the right whether the data is loading, failed
+// or how old it is.
 function header(w, s = ui) {
   const { title, count, note } = s.view.header(s);
-  const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
+  const mark = rex.canFollow && following(s) ? FOLLOW_MARK : "";
+  const left = ` ${title}${count}${note ? ` · ${note}` : ""}${mark}`;
   const load = loadOf(s);
   const error = s.view.error ? s.view.error(s) : load.error;
   const fetchedAt = fetchedAtOf(s);
@@ -2830,7 +3170,7 @@ function header(w, s = ui) {
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
-  return ` ${bold(title)}${dim(count)}${note ? dim(` · ${note}`) : ""}${gap}${paint(status)}`;
+  return ` ${bold(title)}${dim(count)}${note ? dim(` · ${note}`) : ""}${dim(mark)}${gap}${paint(status)}`;
 }
 
 // Whether `line` shows an item, which you can select.
@@ -2943,6 +3283,7 @@ const HELP_MOVE_KEYS = [
 
 const HELP_PANE_KEYS = [
   ["r", "Refresh now"],
+  ["F", "Follow you from tab to tab, or stay in this tab"],
   ["h  ?", "Show or hide this help"],
   ["q  Esc", "Close the list"],
 ];
@@ -2983,6 +3324,7 @@ function issueHelpNow(s) {
     ["Shows", repos ? `the open issues of ${repos} (i for PRs)` : "no repo in this tab (i for PRs)"],
     ["Loads", "the newest 100 open issues of each repo, newest first"],
     ["Refresh", `every ${s.cfg.refresh_seconds} seconds, and on i or a tab switch when older`],
+    followHelp(s),
     ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
@@ -2997,8 +3339,15 @@ function helpMarks(s) {
     [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
     [COMMENTS_MARK, "Review threads that nobody resolved"],
     [MERGED_MARK, `Merged in the last ${s.cfg.merged_minutes} minutes`],
+    ...(s.cfg.notify_agents ? [[PENDING_MARK, "A message waits for an agent on the PR to be idle"]] : []),
     ["dim", "A draft PR"],
   ];
+}
+
+// Whether the list follows you now, for the help of either view.
+function followHelp(s) {
+  if (!rex.canFollow) return ["Follow", "off: following needs Rex"];
+  return ["Follow", following(s) ? "moves to the tab you go to (F stays)" : "stays in its tab (F follows)"];
 }
 
 // What the list does now, from the configuration and the scope.
@@ -3010,7 +3359,8 @@ function helpNow(s) {
     ["Reviews", cfg.review_query || "off (review_query = \"\")"],
     ["Merge", `${cfg.merge_method} is offered first`],
     ["Refresh", `every ${cfg.refresh_seconds} seconds`],
-    ["Follow", cfg.follow ? "moves to the tab you go to" : "stays in its tab"],
+    followHelp(s),
+    ["Agents", cfg.notify_agents ? "idle agents on a PR's branch hear of merges and conflicts" : "off (notify_agents = true turns it on)"],
     ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
@@ -3164,10 +3514,36 @@ async function syncTabRepos(windowId, s = ui) {
 // list lays out without the issues of the last tab; and a lookup that runs
 // is of the last tab: it no longer acts.
 function onTab(windowId, s = ui) {
+  // You may have left the pane of an agent that a message waits for.
+  s.notifier?.retry();
   s.tabMoved = true;
   repoSync += 1;
   relayout(s);
   return s.view.tab(s, windowId);
+}
+
+// Whether the list follows you now: your choice of `F`, else the config's
+// `follow`. The config is read again on each refresh, so a choice of `F` must
+// win, or the next refresh would undo it.
+function following(s = ui) {
+  return s.follow ?? s.cfg.follow;
+}
+
+// The choice of `F` that you made last time, if any.
+function startFollowing(s = ui) {
+  const choice = store.recall("follow", null);
+  s.follow = typeof choice === "boolean" ? choice : null;
+}
+
+// `F`, in any view. Turned on, the list goes to the tab you are in now;
+// turned off, it stays where it is. Without the bridge, nothing follows.
+function toggleFollow(s = ui) {
+  if (!rex.canFollow) return flash("Following needs Rex", s);
+  s.follow = !following(s);
+  store.remember("follow", s.follow);
+  rex.followChanged();
+  const said = s.follow ? "Following on: the list moves to the tab you go to" : "Following off: the list stays in this tab";
+  flash(said, s);
 }
 
 async function toggleScope() {
@@ -3517,8 +3893,8 @@ function helpKey(key, s = ui) {
 }
 
 // A key or a mouse report. The pane answers a question, the help, the mouse,
-// the moves, opening, refreshing, the help key and quitting; the view's own
-// keys (view.keys) answer the rest.
+// the moves, opening, refreshing, following, the help key and quitting; the
+// view's own keys (view.keys) answer the rest.
 function onKey(key, quit, s = ui) {
   if (key === "\x03") return quit(); // Ctrl-C, also during a question
   // A key or a click makes a question that is still on its way out of date.
@@ -3572,6 +3948,8 @@ function onKey(key, quit, s = ui) {
       s.help = true;
       s.helpScroll = 0;
       return;
+    case "F":
+      return toggleFollow(s);
   }
   const own = Object.hasOwn(s.view.keys, key) && s.view.keys[key];
   if (own) return own(s);
@@ -3612,6 +3990,7 @@ function runPane() {
   // knows which tab it is in once the bridge runs.
   rexReady = rex.start();
   process.on("exit", () => rex.stop());
+  startFollowing(ui);
   for (const view of VIEWS) view.start(ui);
   ui.view = VIEWS.find((v) => v.name === store.recall("view", prView.name)) || prView;
   ui.view.show(ui);
@@ -3689,6 +4068,7 @@ if (require.main === module) {
     scopeLabel,
     helpLines,
     header,
+    startFollowing,
     body,
     footer,
     onKey,
@@ -3708,6 +4088,9 @@ if (require.main === module) {
     bridgeConnection,
     rexPort,
     noRex,
+    agentIdle,
+    agentNotifier,
+    onPaneChanged,
     rexFor,
     openList,
     panesOf,
