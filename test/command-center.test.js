@@ -564,7 +564,7 @@ test("search shows each PR one time, newest first", async () => {
   // A query with its own sort keeps the order: the open PRs, then the merged PRs.
   assert.deepEqual(numbers(await searchOf(data, { query: "is:pr sort:created-asc" })), [3, 1, 2]);
   assert.deepEqual(numbers(await searchOf({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } })), [5]);
-  assert.deepEqual(await searchOf({}), { prs: [], hidden: 0 });
+  assert.deepEqual(await searchOf({}), { prs: [], unlisted: [], hidden: 0 });
 });
 
 test("ciState: one failure fails, a running check is pending", () => {
@@ -3420,4 +3420,65 @@ test("conflicts in a PR that waits for your review, or a closed one, tell nobody
   await notifier.refresh([webPr(42, { section: "review" }), webPr(43)]);
   await notifier.refresh([conflicting({ section: "review" }), webPr(43, { state: "CLOSED", mergeable: "CONFLICTING" })]);
   assert.deepEqual(bridge.changes, []);
+});
+
+// GitHub's answer to a search: `open` and `merged` are the nodes of the two
+// searches.
+const prNode = (number, state = "OPEN") => ({
+  number,
+  url: `https://github.com/acme/web/pull/${number}`,
+  title: `PR ${number}`,
+  state,
+  updatedAt: "2026-12-20T10:00:00Z",
+  mergedAt: state === "MERGED" ? "2026-12-20T10:00:00Z" : null,
+  mergeable: "MERGEABLE",
+  baseRefName: "main",
+  headRefName: "fix/x",
+  repository: { nameWithOwner: "acme/web" },
+});
+const searchVars = (args) => Object.fromEntries(args.filter((a) => /^\w+=/.test(a)).map((a) => [a.split("=")[0], a.slice(a.indexOf("=") + 1)]));
+
+test("with merged_minutes = 0 and notify_agents on, the search still finds what merged in the last two refreshes, and does not list it", async () => {
+  const now = Date.parse("2026-12-20T12:00:00.000Z");
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: { open: { issueCount: 1, nodes: [prNode(1)] }, merged: { issueCount: 60, nodes: [prNode(42, "MERGED")] } } }) }));
+  const cfg = cc.makeConfig({ merged_minutes: 0, notify_agents: true, refresh_seconds: 120 });
+  const { prs, hidden, unlisted } = await cc.githubCli({ run: gh.run }).search(cfg, now);
+  const vars = searchVars(gh.calls[0]);
+  assert.equal(vars.withMerged, "true");
+  assert.equal(vars.merged, "is:pr author:@me archived:false is:merged merged:>=2026-12-20T11:56:00Z sort:updated-desc");
+  assert.deepEqual(
+    prs.map((p) => p.number),
+    [1],
+  );
+  assert.equal(hidden, 0, "what the merged search left out is not counted");
+  assert.deepEqual(
+    unlisted.map((p) => [p.number, p.state, p.section]),
+    [[42, "MERGED", "mine"]],
+  );
+});
+
+test("with merged_minutes = 0 and notify_agents off, the search asks for no merged PRs, as before", async () => {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: { open: { nodes: [prNode(1)] } } }) }));
+  const { prs, unlisted } = await cc.githubCli({ run: gh.run }).search(cc.makeConfig({ merged_minutes: 0 }));
+  const vars = searchVars(gh.calls[0]);
+  assert.equal(vars.withMerged, "false");
+  assert.equal(vars.merged, "");
+  assert.deepEqual(
+    prs.map((p) => p.number),
+    [1],
+  );
+  assert.deepEqual(unlisted, []);
+});
+
+test("with merged_minutes = 0, a merge is told once to the agent on it, and the merged PR is not listed", async (t) => {
+  const answers = [{ open: { nodes: [prNode(42)] } }, { open: { nodes: [] }, merged: { nodes: [prNode(42, "MERGED")] } }, { open: { nodes: [] }, merged: { nodes: [prNode(42, "MERGED")] } }];
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: answers.shift() }) }));
+  const { s, bridge, refresh } = notifyPane(t, { config: "notify_agents = true\nmerged_minutes = 0", searches: [] });
+  cc.usePorts({ github: cc.githubCli({ run: gh.run }) });
+  await refresh();
+  await refresh();
+  await refresh();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+  assert.deepEqual(s.items, []);
+  assert.ok(gh.calls.every((args) => searchVars(args).withMerged === "true"));
 });

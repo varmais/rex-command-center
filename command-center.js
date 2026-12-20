@@ -447,9 +447,13 @@ function reviewQuery(cfg) {
 
 // The search for the PRs that merged recently: `query`, with "merged in the
 // last `merged_minutes`" in place of "open". "" when merged PRs are off.
+// With merged PRs off and notify_agents on, it looks back two refreshes, so
+// that a PR that merged since the last refresh is still told to its agents:
+// see unlistedMerged.
 function mergedQuery(cfg, now = Date.now()) {
-  if (!cfg.merged_minutes) return "";
-  const since = new Date(now - cfg.merged_minutes * 60000).toISOString().replace(/\.\d+Z$/, "Z");
+  const minutes = cfg.merged_minutes || (cfg.notify_agents ? (2 * cfg.refresh_seconds) / 60 : 0);
+  if (!minutes) return "";
+  const since = new Date(now - minutes * 60000).toISOString().replace(/\.\d+Z$/, "Z");
   const query = cfg.query
     .replace(/(^|\s)(is|state):open(?=\s|$)/g, " ")
     .replace(/\s+/g, " ")
@@ -477,6 +481,12 @@ function nextExpiry(prs, cfg, now = Date.now()) {
   return times.length ? Math.min(...times) : 0;
 }
 
+// Whether the merged search finds PRs that the list does not show, only for
+// agent messages: merged PRs are off, and notify_agents is on.
+function unlistedMerged(cfg) {
+  return !cfg.merged_minutes && cfg.notify_agents;
+}
+
 // The PRs of the two searches as one list. A query that finds merged PRs
 // already finds them in both searches: each PR shows one time. The merged PRs
 // go in among the open PRs, newest first. A query with its own `sort:` keeps
@@ -484,13 +494,18 @@ function nextExpiry(prs, cfg, now = Date.now()) {
 //
 // The PRs that wait for your review come first, in their own section. A PR
 // that both searches find shows there, because it waits for you.
+//
+// With merged PRs off, the merged PRs that the search found for agent
+// messages are not in the list: → { prs, unlisted }.
 function combinePrs(data, cfg) {
   const byUrl = new Map();
   const add = (nodes, section) => {
     for (const node of nodes) if (node?.number && !byUrl.has(node.url)) byUrl.set(node.url, toPr(node, section));
   };
   add(data?.review?.nodes || [], "review");
-  add([...(data?.open?.nodes || []), ...(data?.merged?.nodes || [])], "mine");
+  const merged = data?.merged?.nodes || [];
+  add([...(data?.open?.nodes || []), ...(unlistedMerged(cfg) ? [] : merged)], "mine");
+  const unlisted = unlistedMerged(cfg) ? merged.filter((n) => n?.number && !byUrl.has(n.url)).map((n) => toPr(n, "mine")) : [];
   const viewer = String(data?.viewer?.login || "").toLowerCase();
   const prs = [...byUrl.values()];
   for (const pr of prs) pr.byOther = !!viewer && pr.author.toLowerCase() !== viewer;
@@ -499,15 +514,16 @@ function combinePrs(data, cfg) {
   const mine = prs.filter((pr) => pr.section === "mine");
   if (!/\bsort:/.test(cfg.review_query || "")) review.sort(newest);
   if (!/\bsort:/.test(cfg.query)) mine.sort(newest);
-  return [...review, ...mine];
+  return { prs: [...review, ...mine], unlisted };
 }
 
 // How many PRs the searches found that the list does not show: each search
 // returns its first 50. Not exact when two searches find one PR, so the header
-// says "more", not a total.
-function hiddenCount(data) {
+// says "more", not a total. A merged search only for agent messages lists
+// nothing, so it hides nothing.
+function hiddenCount(data, cfg) {
   let hidden = 0;
-  for (const s of [data?.open, data?.merged, data?.review]) {
+  for (const s of [data?.open, unlistedMerged(cfg) ? null : data?.merged, data?.review]) {
     if (s) hidden += Math.max(0, (Number(s.issueCount) || 0) - (s.nodes || []).length);
   }
   return hidden;
@@ -837,7 +853,7 @@ async function searchWith(runGh, cfg, now) {
   }
   if (body.errors?.length) throw new Error(oneLine(body.errors[0].message));
   if (r.error) throw new Error(ghError(r));
-  return { prs: combinePrs(body.data, cfg), hidden: hiddenCount(body.data) };
+  return { ...combinePrs(body.data, cfg), hidden: hiddenCount(body.data, cfg) };
 }
 
 // PRs grouped by section and repository, in the order that the search gave
@@ -2353,7 +2369,7 @@ const MESSAGE_FROM = "[command-center]";
 function tellAgents(s) {
   if (!s.cfg.notify_agents) return s.notifier?.reset();
   s.notifier ??= agentNotifier({ panes: agentPanes, tell: (pane, text) => rex.tell(pane, text), say: (line) => flash(line, s) });
-  return s.notifier.refresh(s.prs);
+  return s.notifier.refresh([...s.prs, ...(s.unlisted || [])]);
 }
 
 // The agent panes of the list's session, with their checkouts. Only agents:
@@ -2506,6 +2522,9 @@ const ui = {
   // beyond the 50 of each search.
   prs: [],
   hidden: 0,
+  // The merged PRs that the search found only for agent messages: see
+  // unlistedMerged().
+  unlisted: [],
   // The issues view's data: the cache of each repository that it loaded, by
   // its name in tabRepos: { group, fetchedAt }, `group` the port's group of
   // the repository, or null when it has issues off or is not on GitHub.
@@ -2601,7 +2620,7 @@ const prView = {
   },
   show: (s) => refreshIfStale(s),
   async load(s) {
-    ({ prs: s.prs, hidden: s.hidden } = await github.search(s.cfg));
+    ({ prs: s.prs, hidden: s.hidden, unlisted: s.unlisted = [] } = await github.search(s.cfg));
     // The list does not wait for the messages.
     tellAgents(s);
   },

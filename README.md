@@ -232,6 +232,11 @@ These rules decide which panes are told:
 An agent pane that is not idle, or that you are in, when the event is found
 is not told about it.
 
+Merges are told also with `merged_minutes = 0`. Then the list still searches
+for the PRs that merged in the last two refreshes (`2 × refresh_seconds`), to
+tell their agents, but does not show them. With `notify_agents` off,
+`merged_minutes = 0` does no merged search, as before.
+
 ## This repo or all
 
 `f` switches the list between all PRs and the PRs of the repo of the tab you
