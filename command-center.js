@@ -169,7 +169,8 @@ const DEFAULTS = {
   // the list remembers your choice, and that wins.
   follow: false,
   // Tell the agents that work on your PRs when a PR merges or gets merge
-  // conflicts: the list types a line into their panes. See "Agent messages" in the README.
+  // conflicts: the list types a line into their panes. See "Agent
+  // messages" in the README.
   notify_agents: false,
 };
 
