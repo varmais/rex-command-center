@@ -91,3 +91,13 @@ end)
 rex.on("session_view_changed", function(ctx)
   send({ type = "session_view_changed", session_id = ctx.session_id })
 end)
+
+-- The Program Status or the program of a terminal changed. The list looks at
+-- the pane itself, so only the IDs go.
+rex.on("terminal.program_status_changed", function(ctx)
+  send({ type = "program_status_changed", session_id = ctx.session_id, block_id = ctx.block_id })
+end)
+
+rex.on("terminal.process_changed", function(ctx)
+  send({ type = "process_changed", session_id = ctx.session_id, block_id = ctx.block_id })
+end)

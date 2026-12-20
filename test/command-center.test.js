@@ -266,8 +266,10 @@ test("makeConfig gives defaults and a minimum refresh time", () => {
   assert.equal(cfg.refresh_seconds, 30);
   assert.equal(cfg.query, "is:pr is:open author:@me archived:false");
   assert.deepEqual(cfg.exclude_repos, []);
-  assert.equal(cfg.follow, true);
-  assert.equal(cc.makeConfig({ follow: false }).follow, false);
+  // The list stays in its tab unless the config says follow = true.
+  assert.equal(cfg.follow, false);
+  assert.equal(cc.makeConfig({ follow: true }).follow, true);
+  assert.equal(cc.makeConfig({ follow: "yes" }).follow, false);
 });
 
 test("searchQuery adds excluded repos, drafts and the sort", () => {
@@ -562,7 +564,7 @@ test("search shows each PR one time, newest first", async () => {
   // A query with its own sort keeps the order: the open PRs, then the merged PRs.
   assert.deepEqual(numbers(await searchOf(data, { query: "is:pr sort:created-asc" })), [3, 1, 2]);
   assert.deepEqual(numbers(await searchOf({ open: { nodes: [node(5, "2026-12-01T00:00:00Z")] } })), [5]);
-  assert.deepEqual(await searchOf({}), { prs: [], hidden: 0 });
+  assert.deepEqual(await searchOf({}), { prs: [], unlisted: [], hidden: 0 });
 });
 
 test("ciState: one failure fails, a running check is pending", () => {
@@ -1134,6 +1136,97 @@ test("moving, opening, help and quitting are the pane's keys, for any view", () 
   assert.equal(s.help, false);
   cc.onKey("q", quit, s);
   assert.deepEqual(calls, [["open", "a"], ["quit"]]);
+});
+
+// Following through `F`: settings in a temporary home, so the store writes
+// there, and a Rex port that can follow and counts what `F` asks of it.
+function followPane(t, rex = { ...cc.noRex(), canFollow: true }) {
+  const dir = tempDir(t);
+  cc.useSettings(cc.settingsOf({ HOME: dir }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const asked = [];
+  cc.usePorts({ rex: { ...rex, followChanged: async () => asked.push("followChanged") } });
+  const stored = () => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, ".local/state/rex/command-center/follow.json"), "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  return { asked, stored };
+}
+
+const quitNot = () => assert.fail("quit");
+
+test("F turns following on and off in any view, says so, remembers it, and asks the Rex port to place the list", (t) => {
+  const { asked, stored } = followPane(t);
+  const { view, calls } = fakeView({ keys: { F: () => calls.push(["view F"]) } });
+  for (const s of [paneOf(view), issuePane()]) {
+    t.after(() => clearTimeout(s.flashTimer));
+    asked.length = 0;
+    assert.doesNotMatch(cc.header(70, s), /following/);
+    cc.onKey("F", quitNot, s);
+    assert.match(s.flash, /^Following on/);
+    assert.match(cc.header(70, s), / · following/);
+    assert.deepEqual(stored(), { follow: true });
+    cc.onKey("F", quitNot, s);
+    assert.match(s.flash, /^Following off: the list stays in this tab/);
+    assert.doesNotMatch(cc.header(70, s), /following/);
+    assert.deepEqual(stored(), { follow: false });
+    assert.deepEqual(asked, ["followChanged", "followChanged"]);
+  }
+  assert.deepEqual(calls, [], "F is the pane's key, not the view's");
+});
+
+test("the choice of F wins over the config's follow and survives a new list; without one, the config's follow applies", (t) => {
+  followPane(t);
+  const { view } = fakeView();
+  const on = cc.makeConfig({ follow: true });
+  // No choice yet: the config decides.
+  const first = paneOf(view, { cfg: on });
+  cc.startFollowing(first);
+  assert.match(cc.header(70, first), / · following/);
+  t.after(() => clearTimeout(first.flashTimer));
+  cc.onKey("F", quitNot, first);
+  assert.doesNotMatch(cc.header(70, first), /following/);
+  // A new list, and a config read again: the choice stays.
+  const next = paneOf(view, { cfg: on });
+  cc.startFollowing(next);
+  assert.doesNotMatch(cc.header(70, next), /following/);
+  next.cfg = cc.makeConfig({ follow: true });
+  assert.doesNotMatch(cc.header(70, next), /following/);
+});
+
+test("under no-Rex, F changes nothing and says that following needs Rex", (t) => {
+  const { asked, stored } = followPane(t, cc.noRex());
+  const { view } = fakeView();
+  const s = paneOf(view, { cfg: cc.makeConfig({ follow: true }) });
+  t.after(() => clearTimeout(s.flashTimer));
+  cc.onKey("F", quitNot, s);
+  assert.equal(s.flash, "Following needs Rex");
+  assert.equal(stored(), null);
+  assert.deepEqual(asked, []);
+  assert.doesNotMatch(cc.header(70, s), /following/);
+});
+
+test("the help lists F and whether the list follows you now, in both views, within the width", (t) => {
+  followPane(t);
+  for (const view of [cc.prView, cc.issueView]) {
+    const s = issuePane({ view });
+    t.after(() => clearTimeout(s.flashTimer));
+    const follow = () => cc.helpLines(50, s).find((l) => /^ {2}Follow /.test(l)) || "";
+    assert.ok(cc.helpLines(50, s).some((l) => /^ {2}F {2,}\S/.test(l)), view.name);
+    assert.match(follow(), /stays in its tab \(F follows/);
+    cc.onKey("F", quitNot, s);
+    assert.match(follow(), /moves to the tab you go to \(F/);
+    for (const line of cc.helpLines(50, s)) assert.ok(cc.width(line) <= 50, line);
+  }
+});
+
+test("under no-Rex the help says that following needs Rex", (t) => {
+  followPane(t, cc.noRex());
+  const s = issuePane({ view: cc.prView, cfg: cc.makeConfig({ follow: true }) });
+  assert.match(cc.helpLines(70, s).find((l) => /^ {2}Follow /.test(l)), /off: following needs Rex/);
 });
 
 test("a click selects an item and hands it to the view; a double-click opens it", () => {
@@ -2478,6 +2571,41 @@ test("with follow off the list stays in its tab, and a config change applies wit
   );
 });
 
+test("turning following on moves the list into the tab you are in now; turning it off leaves it where it is", async () => {
+  const bridge = memoryBridge();
+  const cfg = { follow: false };
+  const port = portOf(bridge, { follow: () => cfg.follow });
+  // With following off, you go to w2 and the list stays in w1.
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(bridge.changes, []);
+  cfg.follow = true;
+  await port.followChanged();
+  assert.deepEqual(
+    bridge.changes.map(([name, p]) => [name, p.anchor_block_id || p.block_id]),
+    [
+      ["session.move_block", "c"],
+      ["session.focus_block", "d"],
+    ],
+  );
+  // Off again, in w3: the list stays in w2.
+  bridge.sent.length = 0;
+  cfg.follow = false;
+  await bridge.switchTo("s1", "w3");
+  await port.followChanged();
+  assert.deepEqual(bridge.changes, []);
+  // In the tab of the list already, turning it on moves nothing.
+  const here = memoryBridge();
+  const on = portOf(here, { follow: () => true });
+  await on.followChanged();
+  assert.deepEqual(here.changes, []);
+  assert.equal(on.canFollow, true);
+});
+
+test("only a port with a bridge that runs can follow", () => {
+  assert.equal(portOf({ ...memoryBridge(), off: "nc cannot reach a socket" }).canFollow, false);
+  assert.equal(cc.noRex().canFollow, false);
+});
+
 test("a tab switch in the tab of the list, or in a session without the list, moves nothing", async () => {
   const bridge = memoryBridge();
   const tabs = [];
@@ -2654,7 +2782,7 @@ test("the snapshot has every session, tab and pane, with the folder, program, ti
     panes: { a: { process: { foreground: { pid: 7, name: "node", argv0: "node", cwd: "/src/api" } }, title: "npm test" } },
   });
   const snap = await portOf(bridge).snapshot();
-  const shell = { cwd: "/home/ann", pid: 100, agent: "", title: "", columns: 80 };
+  const shell = { cwd: "/home/ann", pid: 100, agent: "", idle: false, title: "", columns: 80 };
   assert.deepEqual(asJson(snap), {
     host_id: "h1",
     sessions: [
@@ -2670,7 +2798,7 @@ test("the snapshot has every session, tab and pane, with the folder, program, ti
             focused_block_id: "a",
             zoomed_block_id: "a",
             blocks: [
-              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", title: "npm test", columns: 120 },
+              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", idle: false, title: "npm test", columns: 120 },
               // Only a terminal has a folder and a program.
               { block_id: "web", label: "docs", layer: "tiled", rect: [0.5, 0, 0.5, 1], terminal: false, host_id: "h1" },
               // A floating pane has no place in the tiled layout.
@@ -2995,4 +3123,594 @@ test("open does not wait for a bridge that neither connects nor ends", async (t)
   clock.tick(3000);
   await until(() => opened, "open");
   assert.equal(bridge.up, false);
+});
+
+// ---------------------------------------------------------------------------
+// Agent messages
+// ---------------------------------------------------------------------------
+
+test("Antigravity counts as an agent, by its program agy and its Program Status app antigravity-cli", async () => {
+  const panes = {
+    p0: { process: { foreground: { pid: 21, name: "agy", argv0: "/Users/ann/.local/bin/agy" } } },
+    p1: { process: { foreground: { pid: 100, name: "zsh", argv0: "-zsh" } }, program_status: { records: [{ app: "antigravity-cli", state: "idle", updated_at: "2026-12-20T10:00:00Z", owner: { pid: 22 } }] } },
+  };
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", [["p0", 0, 0, 0.5, 1], ["p1", 0.5, 0, 0.5, 1]])] } };
+  const blocks = (await portOf(memoryBridge({ sessions, panes })).snapshot()).sessions[0].windows[0].blocks;
+  assert.deepEqual(
+    blocks.map((b) => [b.agent, b.agent_pid]),
+    [
+      ["agy", 21],
+      ["agy", 22],
+    ],
+  );
+});
+
+test("an agent is idle when its root record says idle or done for the program in front, and you are not in its pane", () => {
+  const fg = { pid: 7, name: "2.1.353", argv0: "/Users/ann/.local/bin/claude" };
+  const root = (state, pid = 7, extra = {}) => ({ app: "claude-code", state, updated_at: "2026-12-20T10:00:00Z", owner: { pid, name: "2.1.353" }, ...extra });
+  // [what, foreground, records, focused, idle]
+  const cases = [
+    ["idle", fg, [root("idle")], false, true],
+    ["done", fg, [root("done")], false, true],
+    ["working", fg, [root("working")], false, false],
+    ["blocked on a question", fg, [root("blocked", 7, { kind: "question" })], false, false],
+    ["blocked on a permission", fg, [root("blocked", 7, { kind: "permission" })], false, false],
+    ["error", fg, [root("error")], false, false],
+    ["no record", fg, [], false, false],
+    ["only a child record: a subagent", fg, [{ ...root("idle"), id: "task-1" }], false, false],
+    ["a record of another program in front: the agent exited", fg, [root("idle", 99)], false, false],
+    ["a record with no owner", fg, [{ app: "claude-code", state: "idle", updated_at: "2026-12-20T10:00:00Z" }], false, false],
+    ["no program in front", undefined, [root("idle")], false, false],
+    ["a root record of a program that is no agent", fg, [root("idle", 7, { app: "cargo" })], false, false],
+    ["the root idle while a subagent works counts the root", fg, [root("idle"), { ...root("working"), id: "task-1" }], false, true],
+    ["you are in its pane", fg, [root("idle")], true, false],
+  ];
+  for (const [what, foreground, records, focused, idle] of cases) {
+    assert.equal(cc.agentIdle({ foreground, status: { records }, focused }), idle, what);
+  }
+  // Lua sends an empty list as {}.
+  assert.equal(cc.agentIdle({ foreground: fg, status: { records: {} }, focused: false }), false, "records as {}");
+});
+
+// An agent pane of the memory bridge: Claude Code with pid `pid`, whose root
+// Program Status record says `state`.
+const claudePane = (pid, state = "idle") => ({
+  process: { foreground: { pid, name: "2.1.353", argv0: "/Users/ann/.local/bin/claude", cwd: "/w" } },
+  program_status: { records: [{ app: "claude-code", state, updated_at: "2026-12-20T10:00:00Z", owner: { pid, name: "2.1.353" } }] },
+});
+
+test("the snapshot says which agents are idle; the pane you are in, the focused pane of the active tab, is not", async () => {
+  // w1 is the active tab, and its focused pane is a. w2's focused pane is b.
+  const sessions = {
+    s1: {
+      active_window_id: "w1",
+      windows: [tabOf("w1", [["a", 0, 0, 0.5, 1], ["x", 0.5, 0, 0.5, 1]], { focused_block_id: "a" }), tabOf("w2", [["b", 0, 0, 0.5, 1], ["c", 0.5, 0, 0.5, 1]])],
+    },
+  };
+  const panes = { a: claudePane(1), x: claudePane(2), b: claudePane(3), c: claudePane(4, "working") };
+  const snap = await portOf(memoryBridge({ sessions, panes })).snapshot();
+  const idle = Object.fromEntries(snap.sessions[0].windows.flatMap((w) => w.blocks).map((b) => [b.block_id, b.idle]));
+  assert.deepEqual(idle, { a: false, x: true, b: true, c: false });
+});
+
+test("a look at one pane gives it as the snapshot does, now: not idle when you are in it, null when it or its session is gone, undefined when Rex cannot say", async () => {
+  const sessions = {
+    s1: { active_window_id: "w1", windows: [tabOf("w1", [["a", 0, 0, 0.5, 1], ["x", 0.5, 0, 0.5, 1]], { focused_block_id: "a" })] },
+  };
+  const bridge = memoryBridge({ sessions, panes: { a: claudePane(1), x: claudePane(2) } });
+  const port = portOf(bridge);
+  const x = await port.look({ session_id: "s1", block_id: "x" });
+  assert.deepEqual([x.session_id, x.window_id, x.agent, x.pid, x.idle, x.focused], ["s1", "w1", "claude", 2, true, false]);
+  const a = await port.look({ session_id: "s1", block_id: "a" });
+  assert.deepEqual([a.idle, a.focused], [false, true], "you are in it");
+  sessions.s1.active_window_id = "w9";
+  assert.equal((await port.look({ session_id: "s1", block_id: "a" })).idle, true, "focused in a tab you are not in");
+  assert.equal(await port.look({ session_id: "s1", block_id: "gone" }), null);
+  assert.equal(await port.look({ session_id: "s9", block_id: "a" }), null, "its session closed");
+  const failing = portOf(memoryBridge({ sessions, panes: { x: claudePane(2) }, fails: (name) => name === "session.view" }));
+  assert.equal(await failing.look({ session_id: "s1", block_id: "x" }), undefined, "Rex fails the view of a session it has");
+  assert.equal(await cc.noRex().look({ session_id: "s1", block_id: "a" }), undefined);
+});
+
+test("the port types a line into a pane as a paste, then presses Enter, and says whether Rex took both", async () => {
+  const bridge = memoryBridge();
+  const port = portOf(bridge);
+  assert.equal(await port.tell({ session_id: "s1", block_id: "b" }, "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42"), true);
+  assert.deepEqual(bridge.changes, [
+    ["block.event", { session_id: "s1", block_id: "b", event: { type: "paste", payload: { text: "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42" } } }],
+    ["block.event", { session_id: "s1", block_id: "b", event: { type: "key", payload: { key: "enter" } } }],
+  ]);
+  const failing = memoryBridge({ fails: (name, params) => name === "block.event" && params.event.type === "paste" });
+  assert.equal(await portOf(failing).tell({ session_id: "s1", block_id: "b" }, "x"), false);
+  assert.deepEqual(failing.changes.map(([, p]) => p.event.type), ["paste"], "no Enter after a paste that failed");
+  assert.equal(await cc.noRex().tell({ session_id: "s1", block_id: "b" }, "x"), false);
+});
+
+test("makeConfig leaves agent messages off unless notify_agents is true", () => {
+  assert.equal(cc.makeConfig({}).notify_agents, false);
+  assert.equal(cc.makeConfig({ notify_agents: true }).notify_agents, true);
+  assert.equal(cc.makeConfig({ notify_agents: "yes" }).notify_agents, false);
+  assert.equal(cc.makeConfig(cc.parseToml("notify_agents = true")).notify_agents, true);
+});
+
+// The notifier, with the port over a memory bridge: `looks` are the panes of
+// the list's session with their checkouts, as panes() gives them, and a
+// look at one pane gives its pane from `looks` (null when it is not there).
+// `lines` are what it said on the message line. `clock` is its timers.
+function notifierOf(looks = [], { look } = {}) {
+  const bridge = memoryBridge();
+  const port = portOf(bridge);
+  const lines = [];
+  const clock = fakeClock();
+  let asked = 0;
+  let changed = 0;
+  const notifier = cc.agentNotifier({
+    panes: async () => (asked++, looks),
+    look: look || (async (p) => looks.find((l) => l.pane.session_id === p.session_id && l.pane.block_id === p.block_id)?.pane ?? null),
+    tell: (pane, text) => port.tell(pane, text),
+    say: (line) => lines.push(line),
+    changed: () => changed++,
+    timers: clock,
+  });
+  return { notifier, bridge, lines, clock, asked: () => asked, changed: () => changed };
+}
+// What the bridge typed, as [block, text] for each paste then Enter.
+const typed = (bridge) => bridge.changes.map(([, p]) => [p.block_id, p.event.type === "paste" ? p.event.payload.text : p.event.payload.key]);
+// The texts that the bridge pasted.
+const pasted = (bridge) => typed(bridge).filter(([, text]) => text !== "enter").map(([, text]) => text);
+const agentPane = (block_id, extra = {}) => ({ session_id: "s1", block_id, agent: "claude", pid: 7, idle: true, ...extra });
+const onBranch = (pane, branch = "fix/x", repos = ["acme/web"]) => ({ pane, branches: [branch], repos });
+const webPr = (number, extra = {}) =>
+  pr(number, { repo: "acme/web", branch: "fix/x", url: `https://github.com/acme/web/pull/${number}`, base: "main", mergeable: "MERGEABLE", ...extra });
+const MERGED_42 = "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42";
+
+test("the notifier's first refresh only records where the PRs are: a PR merged at start tells nobody", async () => {
+  const { notifier, bridge, lines, asked } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+  assert.equal(asked(), 0, "no look at the panes");
+});
+
+test("a PR seen open and then merged is told once to the idle agent that works on it: a paste, then Enter", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.deepEqual(lines, ["Told 1 agent: acme/web#42 merged"]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  await notifier.refresh([]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.equal(bridge.changes.length, 2, "told once");
+});
+
+test("every idle agent pane that works on the PR is told; shells, busy agents, the pane you are in and other branches are not", async () => {
+  const { notifier, bridge, lines } = notifierOf([
+    onBranch(agentPane("a")),
+    onBranch(agentPane("b", { agent: "codex" })),
+    onBranch(agentPane("shell", { agent: "", idle: false })),
+    onBranch(agentPane("busy", { idle: false })),
+    onBranch(agentPane("other"), "fix/y"),
+    onBranch(agentPane("fork"), "fix/x", ["ann/web"]),
+  ]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(
+    typed(bridge).map(([block]) => block),
+    ["a", "a", "b", "b"],
+  );
+  assert.deepEqual(lines, ["Told 2 agents: acme/web#42 merged"]);
+});
+
+test("a PR that waits for your review never tells an agent", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { section: "review" })]);
+  await notifier.refresh([webPr(42, { section: "review", state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+});
+
+test("a message for a busy agent waits, and goes out on the first later look where the agent is idle", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, [], "held while busy");
+  await notifier.retry();
+  assert.deepEqual(bridge.changes, [], "still busy");
+  looks[0].pane.idle = true;
+  await notifier.retry();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+  assert.deepEqual(lines, ["Told 1 agent: acme/web#42 merged"]);
+  await notifier.retry();
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.equal(pasted(bridge).length, 1, "told once");
+});
+
+test("blocked, error, no record and a record of another program all hold the message: the look says not idle", async () => {
+  // The idle rule (agentIdle) turns each of these into idle: false; the
+  // notifier holds the message for each.
+  const looks = ["blocked", "error", "none", "pid"].map((b) => onBranch(agentPane(b, { idle: false })));
+  const { notifier, bridge } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  await notifier.retry();
+  assert.deepEqual(bridge.changes, []);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), true);
+  looks[1].pane.idle = true;
+  await notifier.retry();
+  assert.deepEqual(typed(bridge).map(([b]) => b), ["error", "error"]);
+});
+
+test("the pane you are in holds the message, which goes out once you leave it", async () => {
+  // The port's look says idle: false for the pane you are in.
+  const looks = [onBranch(agentPane("a", { idle: false, focused: true }))];
+  const { notifier, bridge } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  Object.assign(looks[0].pane, { idle: true, focused: false });
+  await notifier.retry();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+});
+
+test("the status is looked at again right before the send: an agent that the snapshot saw idle but is blocked now is not typed into", async () => {
+  // The snapshot saw it idle; a look now says blocked.
+  const now = { ...agentPane("a"), idle: false };
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))], { look: async () => now });
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, [], "blocked now: nothing typed");
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), true, "held");
+  now.idle = true;
+  await notifier.retry();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+});
+
+test("a held message is dropped, with a line, when its pane closes", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines, changed } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  const before = changed();
+  looks.length = 0;
+  await notifier.retry();
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, ["Dropped a message for acme/web#42 merged: its pane closed"]);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), false);
+  assert.ok(changed() > before, "the row loses its mark");
+});
+
+test("a held message is dropped, with a line, when its agent exits: another program in front, or no agent", async () => {
+  for (const after of [{ pid: 99, idle: true }, { agent: "", idle: false }]) {
+    const looks = [onBranch(agentPane("a", { idle: false }))];
+    const { notifier, bridge, lines } = notifierOf(looks);
+    await notifier.refresh([webPr(42)]);
+    await notifier.refresh([webPr(42, { state: "MERGED" })]);
+    Object.assign(looks[0].pane, after);
+    await notifier.retry();
+    assert.deepEqual(bridge.changes, [], JSON.stringify(after));
+    assert.deepEqual(lines, ["Dropped a message for acme/web#42 merged: its agent exited"]);
+  }
+});
+
+test("a held message is dropped, with a line, 30 minutes after it was queued", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines, clock } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  clock.tick(30 * 60000 - 1);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), true);
+  assert.deepEqual(lines, []);
+  clock.tick(1);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), false);
+  assert.deepEqual(lines, ["Dropped a message for acme/web#42 merged: its agent was not idle for 30 minutes"]);
+  looks[0].pane.idle = true;
+  await notifier.retry();
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("an agent gets one held message at a time: the next waits until it is idle again", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge } = notifierOf(looks);
+  const other = (extra) => webPr(43, { ...extra });
+  await notifier.refresh([webPr(42), other()]);
+  await notifier.refresh([webPr(42, { state: "MERGED" }), other({ state: "MERGED" })]);
+  looks[0].pane.idle = true;
+  await notifier.retry();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+  await notifier.retry();
+  assert.deepEqual(pasted(bridge), [MERGED_42, "[command-center] PR acme/web#43 was merged. https://github.com/acme/web/pull/43"]);
+});
+
+test("a reset forgets the held messages", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, clock, lines } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  notifier.reset();
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), false);
+  looks[0].pane.idle = true;
+  await notifier.retry();
+  clock.tick(30 * 60000);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+});
+
+test("after a reset the next refresh is a baseline again", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  notifier.reset();
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+});
+
+// The PR view of a list in session s1, with the config `config` (TOML), and
+// a GitHub port whose searches give `searches` one after the other. Tab w1
+// has the list, which has the focus; tab w2 has an idle Claude Code (a) and
+// a shell (sh), both in a checkout of acme/web on fix/x. `rex` replaces the
+// port over the memory bridge.
+function notifyPane(t, { config = "notify_agents = true", searches, rex, state = "idle" } = {}) {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, "command-center.toml"), config);
+  cc.useSettings(cc.settingsOf({ HOME: dir, COMMAND_CENTER_CONFIG: path.join(dir, "command-center.toml") }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const cwd = path.join(dir, "web");
+  fs.mkdirSync(cwd);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, stdio: "ignore" });
+  git("init", "-q", "-b", "fix/x");
+  git("remote", "add", "origin", "git@github.com:acme/web.git");
+  git("commit", "-q", "--allow-empty", "-m", "start");
+  const sessions = {
+    s1: {
+      active_window_id: "w1",
+      windows: [tabOf("w1", [["me", 0, 0, 1, 1]]), tabOf("w2", [["a", 0, 0, 0.5, 1], ["sh", 0.5, 0, 0.5, 1]])],
+    },
+  };
+  const a = claudePane(7, state);
+  a.process.foreground.cwd = cwd;
+  const bridge = memoryBridge({ sessions, panes: { a, sh: { process: { foreground: { pid: 8, name: "zsh", argv0: "-zsh", cwd } } } } });
+  const results = [...searches];
+  const github = { ...cc.githubDemo(), search: async () => results.shift() };
+  cc.usePorts({ github, rex: rex || portOf(bridge, { onPane: (p) => cc.onPaneChanged(p, s) }) });
+  const s = issuePane({ view: cc.prView, tabRepos: null });
+  t.after(() => [s.refreshTimer, s.flashTimer, s.expiryTimer].forEach(clearTimeout));
+  t.after(() => s.notifier?.reset());
+  // A refresh, and the messages it sends.
+  const refresh = async () => {
+    await cc.refresh(s, cc.prView);
+    await s.notifier?.refresh([]);
+  };
+  return { s, bridge, refresh, a };
+}
+const found = (...prs) => ({ prs, hidden: 0 });
+
+test("while a message waits for a busy agent, the PR's row has the pending mark; it goes when the message goes out on a tab switch", async (t) => {
+  const shown = { title: "Fix x", updatedAt: Date.now(), mergedAt: Date.now() };
+  const { s, bridge, refresh, a } = notifyPane(t, { state: "working", searches: [found(webPr(42, shown)), found(webPr(42, { ...shown, state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.deepEqual(bridge.changes, [], "held while the agent works");
+  const row = () => unstyled(s.view.rows(s.lines, s, 70).find((l) => l.includes("#42")));
+  assert.ok(row().includes("📨"), row());
+  a.program_status.records[0].state = "idle";
+  // You go to tab w2, where the agent is, and into its shell.
+  bridge.sessions.s1.active_window_id = "w2";
+  bridge.sessions.s1.windows[1].focused_block_id = "sh";
+  cc.onTab("w2", s);
+  await until(() => pasted(bridge).length, "the held message");
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+  assert.ok(!row().includes("📨"), row());
+});
+
+test("the help lists the pending mark when agent messages are on, within the width", () => {
+  assert.ok(!cc.helpLines(70).join("\n").includes("📨"));
+  const s = { ...issuePane({ view: cc.prView }), cfg: cc.makeConfig({ notify_agents: true }) };
+  const lines = cc.helpLines(40, s);
+  assert.ok(lines.some((l) => l.includes("📨") && l.includes("A message waits")), lines.join("\n"));
+  for (const line of lines) assert.ok(cc.width(line) <= 40, line);
+});
+
+test("with notify_agents on, a refresh that finds your PR merged tells the idle agent on its branch, and says so", async (t) => {
+  const { s, bridge, refresh } = notifyPane(t, { searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  assert.deepEqual(bridge.changes, [], "the first refresh is the baseline");
+  await refresh();
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.equal(s.flash, "Told 1 agent: acme/web#42 merged");
+});
+
+test("with notify_agents off, the default, a merge tells nobody", async (t) => {
+  const { bridge, refresh } = notifyPane(t, { config: "", searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("under no-Rex, a merge tells nobody and says nothing", async (t) => {
+  let told = 0;
+  const rex = { ...cc.noRex(), tell: async () => (told++, false) };
+  const { s, refresh } = notifyPane(t, { rex, searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.equal(told, 0);
+  assert.equal(s.flash, "");
+});
+
+test("the help says whether agents are told, and how to turn it on, within the width", () => {
+  const off = cc.helpLines(70).join("\n");
+  assert.ok(off.includes("off (notify_agents = true turns it on)"), off);
+  const s = { ...issuePane({ view: cc.prView }), cfg: cc.makeConfig({ notify_agents: true }) };
+  const lines = cc.helpLines(70, s);
+  assert.ok(lines.join("\n").includes("Agents"));
+  assert.ok(lines.join("\n").includes("idle agents on a PR's branch hear of merges and conflicts"));
+  for (const line of lines) assert.ok(cc.width(line) <= 70, line);
+});
+
+const CONFLICT_42 = "[command-center] PR acme/web#42 has merge conflicts with main. https://github.com/acme/web/pull/42";
+const conflicting = (extra = {}) => webPr(42, { mergeable: "CONFLICTING", ...extra });
+
+test("a PR that gets merge conflicts is told once, and again only after a refresh without them", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(typed(bridge), [
+    ["a", CONFLICT_42],
+    ["a", "enter"],
+  ]);
+  assert.deepEqual(lines, ["Told 1 agent: acme/web#42 has merge conflicts"]);
+  await notifier.refresh([conflicting()]);
+  await notifier.refresh([webPr(42, { mergeable: "MERGEABLE", mergeState: "DIRTY" })]);
+  assert.equal(pasted(bridge).length, 1, "not again while the conflict stays, in either field");
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(pasted(bridge), [CONFLICT_42, CONFLICT_42], "again after it cleared");
+});
+
+test("a conflict the PR had when the list started tells nobody, nor while GitHub still calculates", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([conflicting()]);
+  await notifier.refresh([conflicting()]);
+  // UNKNOWN: GitHub has not calculated it yet. That says nothing new.
+  await notifier.refresh([webPr(42, { mergeable: "UNKNOWN" })]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("conflicts in a PR that waits for your review, or a closed one, tell nobody", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { section: "review" }), webPr(43)]);
+  await notifier.refresh([conflicting({ section: "review" }), webPr(43, { state: "CLOSED", mergeable: "CONFLICTING" })]);
+  assert.deepEqual(bridge.changes, []);
+});
+
+// GitHub's answer to a search: `open` and `merged` are the nodes of the two
+// searches.
+const prNode = (number, state = "OPEN") => ({
+  number,
+  url: `https://github.com/acme/web/pull/${number}`,
+  title: `PR ${number}`,
+  state,
+  updatedAt: "2026-12-20T10:00:00Z",
+  mergedAt: state === "MERGED" ? "2026-12-20T10:00:00Z" : null,
+  mergeable: "MERGEABLE",
+  baseRefName: "main",
+  headRefName: "fix/x",
+  repository: { nameWithOwner: "acme/web" },
+});
+const searchVars = (args) => Object.fromEntries(args.filter((a) => /^\w+=/.test(a)).map((a) => [a.split("=")[0], a.slice(a.indexOf("=") + 1)]));
+
+test("with merged_minutes = 0 and notify_agents on, the search still finds what merged in the last two refreshes, and does not list it", async () => {
+  const now = Date.parse("2026-12-20T12:00:00.000Z");
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: { open: { issueCount: 1, nodes: [prNode(1)] }, merged: { issueCount: 60, nodes: [prNode(42, "MERGED")] } } }) }));
+  const cfg = cc.makeConfig({ merged_minutes: 0, notify_agents: true, refresh_seconds: 120 });
+  const { prs, hidden, unlisted } = await cc.githubCli({ run: gh.run }).search(cfg, now);
+  const vars = searchVars(gh.calls[0]);
+  assert.equal(vars.withMerged, "true");
+  assert.equal(vars.merged, "is:pr author:@me archived:false is:merged merged:>=2026-12-20T11:56:00Z sort:updated-desc");
+  assert.deepEqual(
+    prs.map((p) => p.number),
+    [1],
+  );
+  assert.equal(hidden, 0, "what the merged search left out is not counted");
+  assert.deepEqual(
+    unlisted.map((p) => [p.number, p.state, p.section]),
+    [[42, "MERGED", "mine"]],
+  );
+});
+
+test("with merged_minutes = 0 and notify_agents off, the search asks for no merged PRs, as before", async () => {
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: { open: { nodes: [prNode(1)] } } }) }));
+  const { prs, unlisted } = await cc.githubCli({ run: gh.run }).search(cc.makeConfig({ merged_minutes: 0 }));
+  const vars = searchVars(gh.calls[0]);
+  assert.equal(vars.withMerged, "false");
+  assert.equal(vars.merged, "");
+  assert.deepEqual(
+    prs.map((p) => p.number),
+    [1],
+  );
+  assert.deepEqual(unlisted, []);
+});
+
+test("with merged_minutes = 0, a merge is told once to the agent on it, and the merged PR is not listed", async (t) => {
+  const answers = [{ open: { nodes: [prNode(42)] } }, { open: { nodes: [] }, merged: { nodes: [prNode(42, "MERGED")] } }, { open: { nodes: [] }, merged: { nodes: [prNode(42, "MERGED")] } }];
+  const gh = fakeGh(() => ({ stdout: JSON.stringify({ data: answers.shift() }) }));
+  const { s, bridge, refresh } = notifyPane(t, { config: "notify_agents = true\nmerged_minutes = 0", searches: [] });
+  cc.usePorts({ github: cc.githubCli({ run: gh.run }) });
+  await refresh();
+  await refresh();
+  await refresh();
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
+  assert.deepEqual(s.items, []);
+  assert.ok(gh.calls.every((args) => searchVars(args).withMerged === "true"));
+});
+
+// ---------------------------------------------------------------------------
+// Status changes that the bridge passes on
+// ---------------------------------------------------------------------------
+
+test("the port passes on a pane's status and process changes, and nothing else", async () => {
+  const bridge = memoryBridge();
+  const changed = [];
+  portOf(bridge, { onPane: (p) => changed.push(p) });
+  await bridge.emit({ type: "program_status_changed", session_id: "s1", block_id: "a" });
+  await bridge.emit({ type: "process_changed", session_id: "s1", block_id: "b" });
+  await bridge.emit({ type: "session_view_changed", session_id: "s1" });
+  assert.deepEqual(changed, [
+    { session_id: "s1", block_id: "a" },
+    { session_id: "s1", block_id: "b" },
+  ]);
+});
+
+test("a status change of a pane with a waiting message tries only that pane, with no snapshot", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false })), onBranch(agentPane("b", { idle: false }))];
+  const { notifier, bridge, asked } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  const snapshots = asked();
+  looks[0].pane.idle = true;
+  looks[1].pane.idle = true;
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.equal(asked(), snapshots, "no snapshot");
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), true, "b still waits");
+});
+
+test("a process change that shows the agent exited drops its waiting messages", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  Object.assign(looks[0].pane, { agent: "", pid: 100 });
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, ["Dropped a message for acme/web#42 merged: its agent exited"]);
+  assert.equal(notifier.pending("https://github.com/acme/web/pull/42"), false);
+});
+
+test("a status change of a pane with no waiting message looks at nothing", async () => {
+  let looked = 0;
+  const { notifier } = notifierOf([onBranch(agentPane("a"))], { look: async () => (looked++, null) });
+  await notifier.paneChanged({ session_id: "s1", block_id: "a" });
+  assert.equal(looked, 0);
+});
+
+test("through the bridge, an agent that turns idle gets its waiting message at once, without a refresh or a tab switch", async (t) => {
+  const { bridge, refresh, a } = notifyPane(t, { state: "working", searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.deepEqual(bridge.changes, []);
+  a.program_status.records[0].state = "idle";
+  await bridge.emit({ type: "program_status_changed", session_id: "s1", block_id: "a" });
+  await until(() => pasted(bridge).length, "the waiting message");
+  assert.deepEqual(pasted(bridge), [MERGED_42]);
 });
