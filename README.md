@@ -182,6 +182,49 @@ These rules find the tab of a PR:
 A click goes to a tab in another session only through the Rex app that shows
 the list. If no Rex app shows the list, a click does not change other sessions.
 
+## Agent messages
+
+Your agents (Claude Code, Codex, Antigravity and others) work on PR branches
+in Rex tabs. With `notify_agents = true` in the configuration, the list tells
+them what happened to their PRs, so that an agent does not keep working on a
+branch that merged. It is off by default: nothing is typed into a pane unless
+you turn it on.
+
+When one of your PRs (the `query` section, not the PRs that wait for your
+review) merges, the list types one line into each agent pane that works on
+the PR, and presses Enter:
+
+```text
+[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42
+```
+
+The line holds only the fact and the URL of the PR, no title and no
+instruction. Your agent and your own instructions decide what to do with it.
+The message line of the list says what it sent, for example `Told 2 agents:
+acme/web#42 merged`.
+
+These rules decide which panes are told:
+
+- **Agents only.** A pane is an agent pane when the list marks it as one for
+  the tabs of PRs: by its Program Status (OSC 7501) app, or else by the name
+  of its program. Shells, editors and test runners are never typed into.
+- **On the PR.** The pane's checkout works on the PR, by the same rules that
+  find the tab of a PR (see [PRs and their tabs](#prs-and-their-tabs)). Every
+  agent pane on the PR is told.
+- **In the list's own session.** Agents in other Rex sessions are not told.
+- **Idle.** The agent reports over OSC 7501 that it is idle or done, and the
+  report is from the program that runs in the pane now. An agent that works,
+  waits on a question or a permission, or reports an error is not told: an
+  Enter would answer its question. Claude Code and Antigravity report their
+  state. An agent that reports nothing is not told.
+- **Not the pane you are in.** The focused pane of the tab you are in is not
+  told, so a prompt you are writing is not sent.
+- **Once.** Each merge is told once. The first refresh after the list starts
+  only records where your PRs are, so a restart repeats nothing.
+
+An agent pane that is not idle, or that you are in, when the merge is found
+is not told about it.
+
 ## This repo or all
 
 `f` switches the list between all PRs and the PRs of the repo of the tab you
@@ -443,6 +486,7 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `follow` | `false` | `true` moves the list to the tab you go to; `false` keeps it in its tab. Only until you first press `F`: then your choice wins. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
 | `merge_method` | `"squash"` | The merge method that `m` offers first: `"squash"`, `"merge"` or `"rebase"`. |
+| `notify_agents` | `false` | Type a line into the idle agents that work on your PR when it merges. See [Agent messages](#agent-messages). |
 
 `query` takes anything that the GitHub search box takes:
 

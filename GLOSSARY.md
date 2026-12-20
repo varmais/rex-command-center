@@ -53,3 +53,13 @@ _Avoid_: query (that is the PR search of the config)
 **Issues cache**:
 The issues of each repository that the issues view loaded, with when they loaded, kept while the list runs. A tab shows its repositories' issues from it at once, and loads them again only when one is missing or older than `refresh_seconds`.
 _Avoid_: issue store (the store is what the list saves between runs)
+
+## Agents
+
+**Agent pane**:
+A pane whose program is an agent (Claude Code, Codex, Antigravity and others), known by its Program Status app or else by the name of its program.
+_Avoid_: agent tab, agent session
+
+**Agent message**:
+The one line, a fact about a PR and its URL, that the list types into an idle agent pane that works on the PR, followed by Enter, when `notify_agents` is on.
+_Avoid_: notification (that is the human's), prompt, nudge

@@ -2782,7 +2782,7 @@ test("the snapshot has every session, tab and pane, with the folder, program, ti
     panes: { a: { process: { foreground: { pid: 7, name: "node", argv0: "node", cwd: "/src/api" } }, title: "npm test" } },
   });
   const snap = await portOf(bridge).snapshot();
-  const shell = { cwd: "/home/ann", pid: 100, agent: "", title: "", columns: 80 };
+  const shell = { cwd: "/home/ann", pid: 100, agent: "", idle: false, title: "", columns: 80 };
   assert.deepEqual(asJson(snap), {
     host_id: "h1",
     sessions: [
@@ -2798,7 +2798,7 @@ test("the snapshot has every session, tab and pane, with the folder, program, ti
             focused_block_id: "a",
             zoomed_block_id: "a",
             blocks: [
-              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", title: "npm test", columns: 120 },
+              { block_id: "a", label: "shell", layer: "tiled", rect: [0, 0, 0.5, 1], terminal: true, host_id: "h1", cwd: "/src/api", pid: 7, agent: "", idle: false, title: "npm test", columns: 120 },
               // Only a terminal has a folder and a program.
               { block_id: "web", label: "docs", layer: "tiled", rect: [0.5, 0, 0.5, 1], terminal: false, host_id: "h1" },
               // A floating pane has no place in the tiled layout.
@@ -3123,4 +3123,262 @@ test("open does not wait for a bridge that neither connects nor ends", async (t)
   clock.tick(3000);
   await until(() => opened, "open");
   assert.equal(bridge.up, false);
+});
+
+// ---------------------------------------------------------------------------
+// Agent messages
+// ---------------------------------------------------------------------------
+
+test("Antigravity counts as an agent, by its program agy and its Program Status app antigravity-cli", async () => {
+  const panes = {
+    p0: { process: { foreground: { pid: 21, name: "agy", argv0: "/Users/ann/.local/bin/agy" } } },
+    p1: { process: { foreground: { pid: 100, name: "zsh", argv0: "-zsh" } }, program_status: { records: [{ app: "antigravity-cli", state: "idle", updated_at: "2026-12-20T10:00:00Z", owner: { pid: 22 } }] } },
+  };
+  const sessions = { s1: { active_window_id: "w1", windows: [tabOf("w1", [["p0", 0, 0, 0.5, 1], ["p1", 0.5, 0, 0.5, 1]])] } };
+  const blocks = (await portOf(memoryBridge({ sessions, panes })).snapshot()).sessions[0].windows[0].blocks;
+  assert.deepEqual(
+    blocks.map((b) => [b.agent, b.agent_pid]),
+    [
+      ["agy", 21],
+      ["agy", 22],
+    ],
+  );
+});
+
+test("an agent is idle when its root record says idle or done for the program in front, and you are not in its pane", () => {
+  const fg = { pid: 7, name: "2.1.353", argv0: "/Users/ann/.local/bin/claude" };
+  const root = (state, pid = 7, extra = {}) => ({ app: "claude-code", state, updated_at: "2026-12-20T10:00:00Z", owner: { pid, name: "2.1.353" }, ...extra });
+  // [what, foreground, records, focused, idle]
+  const cases = [
+    ["idle", fg, [root("idle")], false, true],
+    ["done", fg, [root("done")], false, true],
+    ["working", fg, [root("working")], false, false],
+    ["blocked on a question", fg, [root("blocked", 7, { kind: "question" })], false, false],
+    ["blocked on a permission", fg, [root("blocked", 7, { kind: "permission" })], false, false],
+    ["error", fg, [root("error")], false, false],
+    ["no record", fg, [], false, false],
+    ["only a child record: a subagent", fg, [{ ...root("idle"), id: "task-1" }], false, false],
+    ["a record of another program in front: the agent exited", fg, [root("idle", 99)], false, false],
+    ["a record with no owner", fg, [{ app: "claude-code", state: "idle", updated_at: "2026-12-20T10:00:00Z" }], false, false],
+    ["no program in front", undefined, [root("idle")], false, false],
+    ["a root record of a program that is no agent", fg, [root("idle", 7, { app: "cargo" })], false, false],
+    ["the root idle while a subagent works counts the root", fg, [root("idle"), { ...root("working"), id: "task-1" }], false, true],
+    ["you are in its pane", fg, [root("idle")], true, false],
+  ];
+  for (const [what, foreground, records, focused, idle] of cases) {
+    assert.equal(cc.agentIdle({ foreground, status: { records }, focused }), idle, what);
+  }
+  // Lua sends an empty list as {}.
+  assert.equal(cc.agentIdle({ foreground: fg, status: { records: {} }, focused: false }), false, "records as {}");
+});
+
+// An agent pane of the memory bridge: Claude Code with pid `pid`, whose root
+// Program Status record says `state`.
+const claudePane = (pid, state = "idle") => ({
+  process: { foreground: { pid, name: "2.1.353", argv0: "/Users/ann/.local/bin/claude", cwd: "/w" } },
+  program_status: { records: [{ app: "claude-code", state, updated_at: "2026-12-20T10:00:00Z", owner: { pid, name: "2.1.353" } }] },
+});
+
+test("the snapshot says which agents are idle; the pane you are in, the focused pane of the active tab, is not", async () => {
+  // w1 is the active tab, and its focused pane is a. w2's focused pane is b.
+  const sessions = {
+    s1: {
+      active_window_id: "w1",
+      windows: [tabOf("w1", [["a", 0, 0, 0.5, 1], ["x", 0.5, 0, 0.5, 1]], { focused_block_id: "a" }), tabOf("w2", [["b", 0, 0, 0.5, 1], ["c", 0.5, 0, 0.5, 1]])],
+    },
+  };
+  const panes = { a: claudePane(1), x: claudePane(2), b: claudePane(3), c: claudePane(4, "working") };
+  const snap = await portOf(memoryBridge({ sessions, panes })).snapshot();
+  const idle = Object.fromEntries(snap.sessions[0].windows.flatMap((w) => w.blocks).map((b) => [b.block_id, b.idle]));
+  assert.deepEqual(idle, { a: false, x: true, b: true, c: false });
+});
+
+test("the port types a line into a pane as a paste, then presses Enter, and says whether Rex took both", async () => {
+  const bridge = memoryBridge();
+  const port = portOf(bridge);
+  assert.equal(await port.tell({ session_id: "s1", block_id: "b" }, "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42"), true);
+  assert.deepEqual(bridge.changes, [
+    ["block.event", { session_id: "s1", block_id: "b", event: { type: "paste", payload: { text: "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42" } } }],
+    ["block.event", { session_id: "s1", block_id: "b", event: { type: "key", payload: { key: "enter" } } }],
+  ]);
+  const failing = memoryBridge({ fails: (name, params) => name === "block.event" && params.event.type === "paste" });
+  assert.equal(await portOf(failing).tell({ session_id: "s1", block_id: "b" }, "x"), false);
+  assert.deepEqual(failing.changes.map(([, p]) => p.event.type), ["paste"], "no Enter after a paste that failed");
+  assert.equal(await cc.noRex().tell({ session_id: "s1", block_id: "b" }, "x"), false);
+});
+
+test("makeConfig leaves agent messages off unless notify_agents is true", () => {
+  assert.equal(cc.makeConfig({}).notify_agents, false);
+  assert.equal(cc.makeConfig({ notify_agents: true }).notify_agents, true);
+  assert.equal(cc.makeConfig({ notify_agents: "yes" }).notify_agents, false);
+  assert.equal(cc.makeConfig(cc.parseToml("notify_agents = true")).notify_agents, true);
+});
+
+// The notifier, with the port over a memory bridge: `looks` are the panes of
+// the list's session with their checkouts, as panes() gives them. `lines`
+// are what it said on the message line.
+function notifierOf(looks = []) {
+  const bridge = memoryBridge();
+  const port = portOf(bridge);
+  const lines = [];
+  let asked = 0;
+  const notifier = cc.agentNotifier({
+    panes: async () => (asked++, looks),
+    tell: (pane, text) => port.tell(pane, text),
+    say: (line) => lines.push(line),
+  });
+  return { notifier, bridge, lines, asked: () => asked };
+}
+// What the bridge typed, as [block, text] for each paste then Enter.
+const typed = (bridge) => bridge.changes.map(([, p]) => [p.block_id, p.event.type === "paste" ? p.event.payload.text : p.event.payload.key]);
+const agentPane = (block_id, extra = {}) => ({ session_id: "s1", block_id, agent: "claude", idle: true, ...extra });
+const onBranch = (pane, branch = "fix/x", repos = ["acme/web"]) => ({ pane, branches: [branch], repos });
+const webPr = (number, extra = {}) =>
+  pr(number, { repo: "acme/web", branch: "fix/x", url: `https://github.com/acme/web/pull/${number}`, base: "main", mergeable: "MERGEABLE", ...extra });
+const MERGED_42 = "[command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42";
+
+test("the notifier's first refresh only records where the PRs are: a PR merged at start tells nobody", async () => {
+  const { notifier, bridge, lines, asked } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+  assert.equal(asked(), 0, "no look at the panes");
+});
+
+test("a PR seen open and then merged is told once to the idle agent that works on it: a paste, then Enter", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.deepEqual(lines, ["Told 1 agent: acme/web#42 merged"]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  await notifier.refresh([]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.equal(bridge.changes.length, 2, "told once");
+});
+
+test("every idle agent pane that works on the PR is told; shells, busy agents, the pane you are in and other branches are not", async () => {
+  const { notifier, bridge, lines } = notifierOf([
+    onBranch(agentPane("a")),
+    onBranch(agentPane("b", { agent: "codex" })),
+    onBranch(agentPane("shell", { agent: "", idle: false })),
+    onBranch(agentPane("busy", { idle: false })),
+    onBranch(agentPane("other"), "fix/y"),
+    onBranch(agentPane("fork"), "fix/x", ["ann/web"]),
+  ]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(
+    typed(bridge).map(([block]) => block),
+    ["a", "a", "b", "b"],
+  );
+  assert.deepEqual(lines, ["Told 2 agents: acme/web#42 merged"]);
+});
+
+test("a PR that waits for your review never tells an agent", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { section: "review" })]);
+  await notifier.refresh([webPr(42, { section: "review", state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+});
+
+test("a merge with no idle agent on it says nothing, and is not told later", async () => {
+  const looks = [onBranch(agentPane("a", { idle: false }))];
+  const { notifier, bridge, lines } = notifierOf(looks);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  looks[0].pane.idle = true;
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+  assert.deepEqual(lines, []);
+});
+
+test("after a reset the next refresh is a baseline again", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  notifier.reset();
+  await notifier.refresh([webPr(42, { state: "MERGED" })]);
+  assert.deepEqual(bridge.changes, []);
+});
+
+// The PR view of a list in session s1, with the config `config` (TOML), and
+// a GitHub port whose searches give `searches` one after the other. Tab w1
+// has the list, which has the focus; tab w2 has an idle Claude Code (a) and
+// a shell (sh), both in a checkout of acme/web on fix/x. `rex` replaces the
+// port over the memory bridge.
+function notifyPane(t, { config = "notify_agents = true", searches, rex } = {}) {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, "command-center.toml"), config);
+  cc.useSettings(cc.settingsOf({ HOME: dir, COMMAND_CENTER_CONFIG: path.join(dir, "command-center.toml") }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const cwd = path.join(dir, "web");
+  fs.mkdirSync(cwd);
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, stdio: "ignore" });
+  git("init", "-q", "-b", "fix/x");
+  git("remote", "add", "origin", "git@github.com:acme/web.git");
+  git("commit", "-q", "--allow-empty", "-m", "start");
+  const sessions = {
+    s1: {
+      active_window_id: "w1",
+      windows: [tabOf("w1", [["me", 0, 0, 1, 1]]), tabOf("w2", [["a", 0, 0, 0.5, 1], ["sh", 0.5, 0, 0.5, 1]])],
+    },
+  };
+  const a = claudePane(7);
+  a.process.foreground.cwd = cwd;
+  const bridge = memoryBridge({ sessions, panes: { a, sh: { process: { foreground: { pid: 8, name: "zsh", argv0: "-zsh", cwd } } } } });
+  const results = [...searches];
+  const github = { ...cc.githubDemo(), search: async () => results.shift() };
+  cc.usePorts({ github, rex: rex || portOf(bridge) });
+  const s = issuePane({ view: cc.prView, tabRepos: null });
+  t.after(() => [s.refreshTimer, s.flashTimer, s.expiryTimer].forEach(clearTimeout));
+  // A refresh, and the messages it sends.
+  const refresh = async () => {
+    await cc.refresh(s, cc.prView);
+    await s.notifier?.refresh([]);
+  };
+  return { s, bridge, refresh };
+}
+const found = (...prs) => ({ prs, hidden: 0 });
+
+test("with notify_agents on, a refresh that finds your PR merged tells the idle agent on its branch, and says so", async (t) => {
+  const { s, bridge, refresh } = notifyPane(t, { searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  assert.deepEqual(bridge.changes, [], "the first refresh is the baseline");
+  await refresh();
+  assert.deepEqual(typed(bridge), [
+    ["a", MERGED_42],
+    ["a", "enter"],
+  ]);
+  assert.equal(s.flash, "Told 1 agent: acme/web#42 merged");
+});
+
+test("with notify_agents off, the default, a merge tells nobody", async (t) => {
+  const { bridge, refresh } = notifyPane(t, { config: "", searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("under no-Rex, a merge tells nobody and says nothing", async (t) => {
+  let told = 0;
+  const rex = { ...cc.noRex(), tell: async () => (told++, false) };
+  const { s, refresh } = notifyPane(t, { rex, searches: [found(webPr(42)), found(webPr(42, { state: "MERGED" }))] });
+  await refresh();
+  await refresh();
+  assert.equal(told, 0);
+  assert.equal(s.flash, "");
+});
+
+test("the help says whether agents are told, and how to turn it on, within the width", () => {
+  const off = cc.helpLines(70).join("\n");
+  assert.ok(off.includes("off (notify_agents = true turns it on)"), off);
+  const s = { ...issuePane({ view: cc.prView }), cfg: cc.makeConfig({ notify_agents: true }) };
+  const lines = cc.helpLines(70, s);
+  assert.ok(lines.join("\n").includes("Agents"));
+  assert.ok(lines.join("\n").includes("idle agents on a PR's branch are told when it merges"));
+  for (const line of lines) assert.ok(cc.width(line) <= 70, line);
 });
