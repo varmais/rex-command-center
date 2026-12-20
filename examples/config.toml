@@ -45,8 +45,8 @@ review_query = "is:pr is:open review-requested:@me archived:false"
 # `m` offers only the methods that the repository allows.
 merge_method = "squash"
 
-# Tell the agents that work on your PRs when a PR merges: the list types one
-# line, the fact and the PR's URL, into each idle agent pane of its session
-# whose checkout works on the PR, and presses Enter. See "Agent messages" in
-# the README.
+# Tell the agents that work on your PRs when a PR merges or gets merge
+# conflicts with its base: the list types one line, the fact and the PR's
+# URL, into each idle agent pane of its session whose checkout works on the
+# PR, and presses Enter. See "Agent messages" in the README.
 notify_agents = false

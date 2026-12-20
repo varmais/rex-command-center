@@ -191,12 +191,16 @@ branch that merged. It is off by default: nothing is typed into a pane unless
 you turn it on.
 
 When one of your PRs (the `query` section, not the PRs that wait for your
-review) merges, the list types one line into each agent pane that works on
-the PR, and presses Enter:
+review) merges, or gets merge conflicts with its base, the list types one line
+into each agent pane that works on the PR, and presses Enter:
 
 ```text
 [command-center] PR acme/web#42 was merged. https://github.com/acme/web/pull/42
+[command-center] PR acme/web#42 has merge conflicts with main. https://github.com/acme/web/pull/42
 ```
+
+A PR has merge conflicts when it has the 🔀 mark in the list. While GitHub
+still calculates whether a PR can merge, the list keeps what it knew.
 
 The line holds only the fact and the URL of the PR, no title and no
 instruction. Your agent and your own instructions decide what to do with it.
@@ -219,10 +223,13 @@ These rules decide which panes are told:
   state. An agent that reports nothing is not told.
 - **Not the pane you are in.** The focused pane of the tab you are in is not
   told, so a prompt you are writing is not sent.
-- **Once.** Each merge is told once. The first refresh after the list starts
-  only records where your PRs are, so a restart repeats nothing.
+- **Once.** Each merge is told once. A conflict is told once, and again only
+  after a refresh found the PR without conflicts and a later one found new
+  ones. The first refresh after the list starts only records where your PRs
+  are, so a restart repeats nothing, and a conflict that a PR already had is
+  not told.
 
-An agent pane that is not idle, or that you are in, when the merge is found
+An agent pane that is not idle, or that you are in, when the event is found
 is not told about it.
 
 ## This repo or all
@@ -486,7 +493,7 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `follow` | `false` | `true` moves the list to the tab you go to; `false` keeps it in its tab. Only until you first press `F`: then your choice wins. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
 | `merge_method` | `"squash"` | The merge method that `m` offers first: `"squash"`, `"merge"` or `"rebase"`. |
-| `notify_agents` | `false` | Type a line into the idle agents that work on your PR when it merges. See [Agent messages](#agent-messages). |
+| `notify_agents` | `false` | Type a line into the idle agents that work on your PR when it merges or gets merge conflicts. See [Agent messages](#agent-messages). |
 
 `query` takes anything that the GitHub search box takes:
 

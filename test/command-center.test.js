@@ -3379,6 +3379,45 @@ test("the help says whether agents are told, and how to turn it on, within the w
   const s = { ...issuePane({ view: cc.prView }), cfg: cc.makeConfig({ notify_agents: true }) };
   const lines = cc.helpLines(70, s);
   assert.ok(lines.join("\n").includes("Agents"));
-  assert.ok(lines.join("\n").includes("idle agents on a PR's branch are told when it merges"));
+  assert.ok(lines.join("\n").includes("idle agents on a PR's branch hear of merges and conflicts"));
   for (const line of lines) assert.ok(cc.width(line) <= 70, line);
+});
+
+const CONFLICT_42 = "[command-center] PR acme/web#42 has merge conflicts with main. https://github.com/acme/web/pull/42";
+const conflicting = (extra = {}) => webPr(42, { mergeable: "CONFLICTING", ...extra });
+// The texts that the bridge pasted.
+const pasted = (bridge) => typed(bridge).filter(([, text]) => text !== "enter").map(([, text]) => text);
+
+test("a PR that gets merge conflicts is told once, and again only after a refresh without them", async () => {
+  const { notifier, bridge, lines } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(typed(bridge), [
+    ["a", CONFLICT_42],
+    ["a", "enter"],
+  ]);
+  assert.deepEqual(lines, ["Told 1 agent: acme/web#42 has merge conflicts"]);
+  await notifier.refresh([conflicting()]);
+  await notifier.refresh([webPr(42, { mergeable: "MERGEABLE", mergeState: "DIRTY" })]);
+  assert.equal(pasted(bridge).length, 1, "not again while the conflict stays, in either field");
+  await notifier.refresh([webPr(42)]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(pasted(bridge), [CONFLICT_42, CONFLICT_42], "again after it cleared");
+});
+
+test("a conflict the PR had when the list started tells nobody, nor while GitHub still calculates", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([conflicting()]);
+  await notifier.refresh([conflicting()]);
+  // UNKNOWN: GitHub has not calculated it yet. That says nothing new.
+  await notifier.refresh([webPr(42, { mergeable: "UNKNOWN" })]);
+  await notifier.refresh([conflicting()]);
+  assert.deepEqual(bridge.changes, []);
+});
+
+test("conflicts in a PR that waits for your review, or a closed one, tell nobody", async () => {
+  const { notifier, bridge } = notifierOf([onBranch(agentPane("a"))]);
+  await notifier.refresh([webPr(42, { section: "review" }), webPr(43)]);
+  await notifier.refresh([conflicting({ section: "review" }), webPr(43, { state: "CLOSED", mergeable: "CONFLICTING" })]);
+  assert.deepEqual(bridge.changes, []);
 });

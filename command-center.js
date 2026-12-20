@@ -168,8 +168,8 @@ const DEFAULTS = {
   // leaves it where you opened it. Only the start value: once you press `F`,
   // the list remembers your choice, and that wins.
   follow: false,
-  // Tell the agents that work on your PRs when a PR merges: the list types a
-  // line into their panes. See "Agent messages" in the README.
+  // Tell the agents that work on your PRs when a PR merges or gets merge
+  // conflicts: the list types a line into their panes. See "Agent messages" in the README.
   notify_agents: false,
 };
 
@@ -2378,15 +2378,28 @@ async function agentPanes() {
 // the line through the Rex port, → whether it did. `say(line)` puts a line
 // on the message line. The notifier asks Rex nothing itself.
 function agentNotifier({ panes, tell, say }) {
-  // What each PR was at its last refresh, by URL: { open }. null until the
-  // first refresh. A PR that a refresh does not find keeps what it was.
+  // What each PR was at its last refresh, by URL: { open, conflict }.
+  // `conflict` is undefined while GitHub has not calculated it. null until
+  // the first refresh. A PR that a refresh does not find keeps what it was.
   let seen = null;
   // Messages go out one refresh at a time, in order.
   let sending = Promise.resolve();
 
-  // What changed for `pr` since the last refresh: a message, or null.
-  function change(pr, was) {
-    if (was?.open && pr.state === "MERGED") return { pr, what: "merged", text: `${MESSAGE_FROM} PR ${pr.repo}#${pr.number} was merged. ${pr.url}` };
+  // What `pr` is now: a conflict counts only once GitHub has calculated it.
+  // So a conflict is told again only after a refresh that knew it cleared.
+  function stateOf(pr, was) {
+    const known = hasConflicts(pr) || pr.mergeable !== "UNKNOWN";
+    return { open: pr.state === "OPEN", conflict: known ? hasConflicts(pr) : was?.conflict };
+  }
+
+  // What changed for `pr` since the last refresh (`was`, now `is`): a
+  // message, or null.
+  function change(pr, was, is) {
+    const name = `PR ${pr.repo}#${pr.number}`;
+    if (was?.open && pr.state === "MERGED") return { pr, what: "merged", text: `${MESSAGE_FROM} ${name} was merged. ${pr.url}` };
+    if (is.open && is.conflict && was?.conflict === false) {
+      return { pr, what: "has merge conflicts", text: `${MESSAGE_FROM} ${name} has merge conflicts with ${pr.base}. ${pr.url}` };
+    }
     return null;
   }
 
@@ -2412,9 +2425,10 @@ function agentNotifier({ panes, tell, say }) {
       for (const pr of prs) {
         if (pr.section !== "mine" || !pr.url) continue;
         const was = seen.get(pr.url);
-        const m = !first && change(pr, was);
+        const is = stateOf(pr, was);
+        const m = !first && change(pr, was, is);
         if (m) messages.push(m);
-        seen.set(pr.url, { open: pr.state === "OPEN" });
+        seen.set(pr.url, is);
       }
       if (messages.length) sending = sending.then(() => send(messages)).catch(() => {});
       return sending;
@@ -3199,7 +3213,7 @@ function helpNow(s) {
     ["Merge", `${cfg.merge_method} is offered first`],
     ["Refresh", `every ${cfg.refresh_seconds} seconds`],
     followHelp(s),
-    ["Agents", cfg.notify_agents ? "idle agents on a PR's branch are told when it merges" : "off (notify_agents = true turns it on)"],
+    ["Agents", cfg.notify_agents ? "idle agents on a PR's branch hear of merges and conflicts" : "off (notify_agents = true turns it on)"],
     ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
