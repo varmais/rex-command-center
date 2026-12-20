@@ -20,7 +20,7 @@ A pane with the list's label that Rex brought back as a shell after a restart; i
 _Avoid_: dead list, stale pane
 
 **Following**:
-The list moving to the right edge of the tab you go to, at the width you gave it.
+The list moving to the right edge of the tab you go to, at the width you gave it. Off by default; `F` turns it on and off, and the list remembers the choice, which wins over the config's `follow`.
 
 **Bridge**:
 The Rex script that the list keeps running: it passes Rex events to the list and Rex calls from it, and decides nothing.

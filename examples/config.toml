@@ -32,8 +32,9 @@ merged_minutes = 5
 # Push `r` in the list to refresh at once.
 refresh_seconds = 120
 
-# Move the list to each tab that you go to. false leaves it in its tab.
-follow = true
+# Move the list to each tab that you go to. false (the default) leaves it in
+# its tab. Only until you first press F in the list: then your choice wins.
+follow = false
 
 # The search for the PRs that wait for your review. They show first, in a
 # section of their own, with their authors. It uses the same exclude_repos

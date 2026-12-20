@@ -75,6 +75,7 @@ These keys work in the list:
 | `PgUp` `PgDn`, `g` `G` | Move one page, to the top, or to the bottom. |
 | `⏎`, `o` | Open the selected PR in your browser. |
 | `r` | Refresh now. |
+| `F` | [Follow you](#it-follows-you) from tab to tab, or stay in the tab the list is in now. |
 | `m` | Merge the selected PR. The list asks for the method first. |
 | `M` | [Merge as admin](#admin-merge), past the rules of the base branch, when GitHub lets you. The list asks first, in red. |
 | `a` | Approve the selected PR. The list asks first. Only for PRs by other people. |
@@ -82,7 +83,7 @@ These keys work in the list:
 | `i` | Show the [open issues](#issues) of the repo of the tab you are in, or the PRs again. |
 | `/` | In the issues list: [search](#search-the-issues) the titles and numbers of the issues. |
 | `l` | In the issues list: [filter by labels](#filter-by-labels). |
-| `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh and config file). `↑` `↓` scroll it, and any other key closes it. |
+| `h`, `?` | Show the help: every key, mouse action and mark, and what the list does now (its searches, scope, merge method, refresh, following and config file). `↑` `↓` scroll it, and any other key closes it. |
 | `q`, `Esc` | Close the list. Rex closes its pane. In the issues list, `Esc` first clears the search, if there is one. |
 
 The list opens a PR with `rex open`. So the PR opens in the browser of the
@@ -97,27 +98,46 @@ To print the list one time, without the pane, run this command:
 
 ## It follows you
 
+The list stays in the tab where you opened it. Press `F` to make it follow
+you, and `F` again to keep it in the tab it is in now. While it follows you,
+the header says so:
+
+```text
+ Pull requests 3 · following
+```
+
 A Rex pane is in one tab, and no pane shows in all tabs. Floating panes also
-belong to one tab. So the list follows you. When you go to another tab of its
-session, the list moves to the right edge of that tab, at the width that it
-had. Resize the list one time, and it keeps that width in each tab. The
-program of the list does not stop during the move, so nothing loads again.
+belong to one tab. So to stay in view, the list follows you. When `F` turns
+following on, the list moves to the tab you are in at once. When you go to
+another tab of its session, the list moves to the right edge of that tab, at
+the width that it had. Resize the list one time, and it keeps that width in
+each tab. The program of the list does not stop during the move, so nothing
+loads again.
 
 The move comes some milliseconds after you switch tabs in the tab bar. So for
 a short time, you can see the new tab without the list. When you click a PR in
 the list, the list moves into the tab of the PR first, and then Rex shows that
-tab. So you do not see that tab without the list.
+tab. So you do not see that tab without the list. When the list does not
+follow you, a click on a PR still shows its tab, and the list stays where it
+is.
 
-When the last of your panes in a tab exits, the list is alone in that tab.
-Rex closes a tab when its last pane closes, but the list keeps the tab open.
-So the list takes you to the tab you were in before. The list follows you, and
-Rex closes the empty tab. This is what Rex does without the list.
+While the list follows you, and the last of your panes in a tab exits, the
+list is alone in that tab. Rex closes a tab when its last pane closes, but
+the list keeps the tab open. So the list takes you to the tab you were in
+before. The list follows you, and Rex closes the empty tab. This is what Rex
+does without the list.
 
 The list follows you only in its own session. If you go to another session,
 the list stays in its tab.
 
-Set `follow = false` to keep the list in the tab where you opened it. A
-change of `follow` applies at the next refresh, without a new list.
+The list remembers your choice of `F` in
+`~/.local/state/rex/command-center/follow.json`, next to `scope.json`, so a new
+list starts the same way. Until you first press `F`, `follow` in the
+[configuration](#configuration) decides: set `follow = true` to have the list
+follow you from the start; a change of `follow` applies at the next refresh,
+without a new list. Once you have pressed `F`, your choice wins over
+`follow`. Without the bridge (see below), in demo mode or outside Rex, the
+list cannot follow you, and `F` says so.
 
 ### Without nc
 
@@ -420,7 +440,7 @@ cp ~/.local/share/rex-command-center/examples/config.toml ~/.config/rex/command-
 | `show_drafts` | `true` | Show draft PRs (dim). `false` removes them. |
 | `merged_minutes` | `5` | Also show the PRs that merged in the last this many minutes (🟣). `0` shows only open PRs. |
 | `refresh_seconds` | `120` | How often the list refreshes by itself. The minimum is 30. |
-| `follow` | `true` | Move the list to the tab you go to. `false` keeps it in its tab. |
+| `follow` | `false` | `true` moves the list to the tab you go to; `false` keeps it in its tab. Only until you first press `F`: then your choice wins. |
 | `review_query` | `"is:pr is:open review-requested:@me archived:false"` | The search for the PRs that wait for your review. `""` turns the section off. |
 | `merge_method` | `"squash"` | The merge method that `m` offers first: `"squash"`, `"merge"` or `"rebase"`. |
 
@@ -548,7 +568,7 @@ shows without a new list. The file is `rex/command-center.toml` in
 ## Differences from herdr-command-center
 
 - herdr has Spaces. Rex has tabs in sessions. So a click goes to a tab, and
-  the list follows you from tab to tab in its session.
+  with `F` the list follows you from tab to tab in its session.
 - herdr plugins have hooks for focus events. Rex has Lua scripts that get
   events. So the list runs its own script while it runs. You do not need a
   hook or a lock file.

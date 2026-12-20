@@ -9,8 +9,9 @@
 // of the tab you are in instead.
 //
 // This is the Rex version of herdr-command-center. herdr has Spaces. Rex has
-// tabs, so the list goes to the tab that works on a PR, and it follows you
-// from tab to tab. In the Rex API, a tab is a window and a pane is a block.
+// tabs, so the list goes to the tab that works on a PR, and with `F` it
+// follows you from tab to tab. In the Rex API, a tab is a window and a pane
+// is a block.
 //
 //   node command-center.js           run the list (in a Rex pane)
 //   node command-center.js --open    open the list, or focus it if it is open
@@ -96,7 +97,7 @@ function useSettings(s) {
   ({ bold, dim, red, yellow, inverse, label } = stylesOf(s));
   github = s.demo ? githubDemo() : githubCli();
   store = storeIn(s.stateDir);
-  rex = rexFor(s, { store, follow: () => ui.cfg.follow, onTab: (id) => onTab(id), onChange: () => draw() });
+  rex = rexFor(s, { store, follow: () => following(ui), onTab: (id) => onTab(id), onChange: () => draw() });
 }
 
 // Put other ports in place of those of the settings: { github, rex }, each
@@ -108,7 +109,8 @@ function usePorts(ports) {
 // ---------------------------------------------------------------------------
 // Store
 //
-// What the list remembers between runs: the scope, the view and the width.
+// What the list remembers between runs: the scope, the view, whether it
+// follows you, and the width.
 // Each value is a JSON file of its own in the state folder, as
 // { name: value }.
 // ---------------------------------------------------------------------------
@@ -163,8 +165,9 @@ const DEFAULTS = {
   // How often the list refreshes by itself. `r` refreshes on demand.
   refresh_seconds: 120,
   // Move the list to the tab you go to, so it is always in view. false
-  // leaves it where you opened it.
-  follow: true,
+  // leaves it where you opened it. Only the start value: once you press `F`,
+  // the list remembers your choice, and that wins.
+  follow: false,
 };
 
 // Remove a trailing `# comment`, but not a `#` in a quoted value.
@@ -227,7 +230,7 @@ function makeConfig(user) {
   cfg.merged_minutes = minutes >= 0 ? minutes : DEFAULTS.merged_minutes;
   delete cfg.merged_hours;
   cfg.refresh_seconds = Math.max(30, Number(cfg.refresh_seconds) || DEFAULTS.refresh_seconds);
-  cfg.follow = cfg.follow !== false;
+  cfg.follow = cfg.follow === true;
   return cfg;
 }
 
@@ -1618,6 +1621,10 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 //                       `pane` ({ command, cwd, env }) at the right edge of
 //                       the tab of the pane `beside` (or of the pane you
 //                       are in) and closes the husks; → "" or why not
+//   followChanged()     following turned on or off: when it is on now, moves
+//                       the list into the tab you are in now
+//   canFollow           whether the list can follow you: not in no-Rex, nor
+//                       when the bridge cannot run
 //   off                 why the Rex features are off, or ""
 //   tabRepos            in demo mode, the made-up repositories of every tab
 //
@@ -1768,6 +1775,17 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     return true;
   }
 
+  // Following just turned on: the list goes to the tab you are in, as on a
+  // tab switch, so you need not switch tabs to see it. Turned off, the list
+  // stays where it is.
+  async function followChanged() {
+    if (!follow()) return;
+    const own = await ownSession();
+    if (!own) return;
+    const { mine, active } = await where(own);
+    if (mine && active && mine !== active) await moveInto(own, mine, active);
+  }
+
   // The width of the list when it shares its tab, and its tab is not zoomed.
   // A list alone in a tab, or zoomed, is as wide as the tab, and that is not
   // the width you want. Only a list that a Rex app shows has a real width: a
@@ -1899,7 +1917,13 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     get off() {
       return bridge.off;
     },
+    get canFollow() {
+      return !bridge.off;
+    },
     ownSession: safely(ownSession, ""),
+    // In turn with the tab switches, so that it never moves the list at the
+    // same time as one.
+    followChanged: () => inTurn(followChanged),
     showTab: safely(showTab, false),
     noteWidth: safely(noteWidth, undefined),
     // When Rex cannot be asked, the list is as it is outside Rex.
@@ -1958,8 +1982,10 @@ function noRex({ tabRepos } = {}) {
     start: async () => {},
     stop() {},
     off: "",
+    canFollow: false,
     tabRepos,
     ownSession: async () => "",
+    followChanged: async () => {},
     showTab: async () => false,
     noteWidth: async () => {},
     snapshot: async () => ({ sessions: [] }),
@@ -2346,6 +2372,9 @@ const ui = {
   // Counts the keys and clicks, so a question that waited for GitHub knows
   // whether you did something else meanwhile.
   input: 0,
+  // Your choice of `F`: true follows you, false stays in the tab, and null,
+  // before you first press `F`, leaves it to the config. See following().
+  follow: null,
   // The PR view's scope: "all", or "repo": only the PRs of the repositories
   // of the tab you are in.
   scope: "all",
@@ -2804,11 +2833,16 @@ function staleIn(s) {
   return fetchedAt ? Math.max(0, fetchedAt + s.cfg.refresh_seconds * 1000 - nowOf(s)) : 0;
 }
 
-// The top line: the view's title, count and note on the left, and on the
-// right whether the data is loading, failed or how old it is.
+// What the header adds while the list follows you.
+const FOLLOW_MARK = " · following";
+
+// The top line: the view's title, count and note, and whether the list
+// follows you, on the left; on the right whether the data is loading, failed
+// or how old it is.
 function header(w, s = ui) {
   const { title, count, note } = s.view.header(s);
-  const left = ` ${title}${count}${note ? ` · ${note}` : ""}`;
+  const mark = rex.canFollow && following(s) ? FOLLOW_MARK : "";
+  const left = ` ${title}${count}${note ? ` · ${note}` : ""}${mark}`;
   const load = loadOf(s);
   const error = s.view.error ? s.view.error(s) : load.error;
   const fetchedAt = fetchedAtOf(s);
@@ -2830,7 +2864,7 @@ function header(w, s = ui) {
   }
   status = fit(status, w - width(left) - 2);
   const gap = " ".repeat(Math.max(1, w - width(left) - width(status)));
-  return ` ${bold(title)}${dim(count)}${note ? dim(` · ${note}`) : ""}${gap}${paint(status)}`;
+  return ` ${bold(title)}${dim(count)}${note ? dim(` · ${note}`) : ""}${dim(mark)}${gap}${paint(status)}`;
 }
 
 // Whether `line` shows an item, which you can select.
@@ -2943,6 +2977,7 @@ const HELP_MOVE_KEYS = [
 
 const HELP_PANE_KEYS = [
   ["r", "Refresh now"],
+  ["F", "Follow you from tab to tab, or stay in this tab"],
   ["h  ?", "Show or hide this help"],
   ["q  Esc", "Close the list"],
 ];
@@ -2983,6 +3018,7 @@ function issueHelpNow(s) {
     ["Shows", repos ? `the open issues of ${repos} (i for PRs)` : "no repo in this tab (i for PRs)"],
     ["Loads", "the newest 100 open issues of each repo, newest first"],
     ["Refresh", `every ${s.cfg.refresh_seconds} seconds, and on i or a tab switch when older`],
+    followHelp(s),
     ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
@@ -3001,6 +3037,12 @@ function helpMarks(s) {
   ];
 }
 
+// Whether the list follows you now, for the help of either view.
+function followHelp(s) {
+  if (!rex.canFollow) return ["Follow", "off: following needs Rex"];
+  return ["Follow", following(s) ? "moves to the tab you go to (F stays)" : "stays in its tab (F follows)"];
+}
+
 // What the list does now, from the configuration and the scope.
 function helpNow(s) {
   const cfg = s.cfg;
@@ -3010,7 +3052,7 @@ function helpNow(s) {
     ["Reviews", cfg.review_query || "off (review_query = \"\")"],
     ["Merge", `${cfg.merge_method} is offered first`],
     ["Refresh", `every ${cfg.refresh_seconds} seconds`],
-    ["Follow", cfg.follow ? "moves to the tab you go to" : "stays in its tab"],
+    followHelp(s),
     ["Config", settings.configPath.replace(settings.home, "~")],
   ];
 }
@@ -3168,6 +3210,30 @@ function onTab(windowId, s = ui) {
   repoSync += 1;
   relayout(s);
   return s.view.tab(s, windowId);
+}
+
+// Whether the list follows you now: your choice of `F`, else the config's
+// `follow`. The config is read again on each refresh, so a choice of `F` must
+// win, or the next refresh would undo it.
+function following(s = ui) {
+  return s.follow ?? s.cfg.follow;
+}
+
+// The choice of `F` that you made last time, if any.
+function startFollowing(s = ui) {
+  const choice = store.recall("follow", null);
+  s.follow = typeof choice === "boolean" ? choice : null;
+}
+
+// `F`, in any view. Turned on, the list goes to the tab you are in now;
+// turned off, it stays where it is. Without the bridge, nothing follows.
+function toggleFollow(s = ui) {
+  if (!rex.canFollow) return flash("Following needs Rex", s);
+  s.follow = !following(s);
+  store.remember("follow", s.follow);
+  rex.followChanged();
+  const said = s.follow ? "Following on: the list moves to the tab you go to" : "Following off: the list stays in this tab";
+  flash(said, s);
 }
 
 async function toggleScope() {
@@ -3517,8 +3583,8 @@ function helpKey(key, s = ui) {
 }
 
 // A key or a mouse report. The pane answers a question, the help, the mouse,
-// the moves, opening, refreshing, the help key and quitting; the view's own
-// keys (view.keys) answer the rest.
+// the moves, opening, refreshing, following, the help key and quitting; the
+// view's own keys (view.keys) answer the rest.
 function onKey(key, quit, s = ui) {
   if (key === "\x03") return quit(); // Ctrl-C, also during a question
   // A key or a click makes a question that is still on its way out of date.
@@ -3572,6 +3638,8 @@ function onKey(key, quit, s = ui) {
       s.help = true;
       s.helpScroll = 0;
       return;
+    case "F":
+      return toggleFollow(s);
   }
   const own = Object.hasOwn(s.view.keys, key) && s.view.keys[key];
   if (own) return own(s);
@@ -3612,6 +3680,7 @@ function runPane() {
   // knows which tab it is in once the bridge runs.
   rexReady = rex.start();
   process.on("exit", () => rex.stop());
+  startFollowing(ui);
   for (const view of VIEWS) view.start(ui);
   ui.view = VIEWS.find((v) => v.name === store.recall("view", prView.name)) || prView;
   ui.view.show(ui);
@@ -3689,6 +3758,7 @@ if (require.main === module) {
     scopeLabel,
     helpLines,
     header,
+    startFollowing,
     body,
     footer,
     onKey,

@@ -266,8 +266,10 @@ test("makeConfig gives defaults and a minimum refresh time", () => {
   assert.equal(cfg.refresh_seconds, 30);
   assert.equal(cfg.query, "is:pr is:open author:@me archived:false");
   assert.deepEqual(cfg.exclude_repos, []);
-  assert.equal(cfg.follow, true);
-  assert.equal(cc.makeConfig({ follow: false }).follow, false);
+  // The list stays in its tab unless the config says follow = true.
+  assert.equal(cfg.follow, false);
+  assert.equal(cc.makeConfig({ follow: true }).follow, true);
+  assert.equal(cc.makeConfig({ follow: "yes" }).follow, false);
 });
 
 test("searchQuery adds excluded repos, drafts and the sort", () => {
@@ -1134,6 +1136,97 @@ test("moving, opening, help and quitting are the pane's keys, for any view", () 
   assert.equal(s.help, false);
   cc.onKey("q", quit, s);
   assert.deepEqual(calls, [["open", "a"], ["quit"]]);
+});
+
+// Following through `F`: settings in a temporary home, so the store writes
+// there, and a Rex port that can follow and counts what `F` asks of it.
+function followPane(t, rex = { ...cc.noRex(), canFollow: true }) {
+  const dir = tempDir(t);
+  cc.useSettings(cc.settingsOf({ HOME: dir }));
+  t.after(() => cc.useSettings(cc.settingsOf({})));
+  const asked = [];
+  cc.usePorts({ rex: { ...rex, followChanged: async () => asked.push("followChanged") } });
+  const stored = () => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, ".local/state/rex/command-center/follow.json"), "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  return { asked, stored };
+}
+
+const quitNot = () => assert.fail("quit");
+
+test("F turns following on and off in any view, says so, remembers it, and asks the Rex port to place the list", (t) => {
+  const { asked, stored } = followPane(t);
+  const { view, calls } = fakeView({ keys: { F: () => calls.push(["view F"]) } });
+  for (const s of [paneOf(view), issuePane()]) {
+    t.after(() => clearTimeout(s.flashTimer));
+    asked.length = 0;
+    assert.doesNotMatch(cc.header(70, s), /following/);
+    cc.onKey("F", quitNot, s);
+    assert.match(s.flash, /^Following on/);
+    assert.match(cc.header(70, s), / · following/);
+    assert.deepEqual(stored(), { follow: true });
+    cc.onKey("F", quitNot, s);
+    assert.match(s.flash, /^Following off: the list stays in this tab/);
+    assert.doesNotMatch(cc.header(70, s), /following/);
+    assert.deepEqual(stored(), { follow: false });
+    assert.deepEqual(asked, ["followChanged", "followChanged"]);
+  }
+  assert.deepEqual(calls, [], "F is the pane's key, not the view's");
+});
+
+test("the choice of F wins over the config's follow and survives a new list; without one, the config's follow applies", (t) => {
+  followPane(t);
+  const { view } = fakeView();
+  const on = cc.makeConfig({ follow: true });
+  // No choice yet: the config decides.
+  const first = paneOf(view, { cfg: on });
+  cc.startFollowing(first);
+  assert.match(cc.header(70, first), / · following/);
+  t.after(() => clearTimeout(first.flashTimer));
+  cc.onKey("F", quitNot, first);
+  assert.doesNotMatch(cc.header(70, first), /following/);
+  // A new list, and a config read again: the choice stays.
+  const next = paneOf(view, { cfg: on });
+  cc.startFollowing(next);
+  assert.doesNotMatch(cc.header(70, next), /following/);
+  next.cfg = cc.makeConfig({ follow: true });
+  assert.doesNotMatch(cc.header(70, next), /following/);
+});
+
+test("under no-Rex, F changes nothing and says that following needs Rex", (t) => {
+  const { asked, stored } = followPane(t, cc.noRex());
+  const { view } = fakeView();
+  const s = paneOf(view, { cfg: cc.makeConfig({ follow: true }) });
+  t.after(() => clearTimeout(s.flashTimer));
+  cc.onKey("F", quitNot, s);
+  assert.equal(s.flash, "Following needs Rex");
+  assert.equal(stored(), null);
+  assert.deepEqual(asked, []);
+  assert.doesNotMatch(cc.header(70, s), /following/);
+});
+
+test("the help lists F and whether the list follows you now, in both views, within the width", (t) => {
+  followPane(t);
+  for (const view of [cc.prView, cc.issueView]) {
+    const s = issuePane({ view });
+    t.after(() => clearTimeout(s.flashTimer));
+    const follow = () => cc.helpLines(50, s).find((l) => /^ {2}Follow /.test(l)) || "";
+    assert.ok(cc.helpLines(50, s).some((l) => /^ {2}F {2,}\S/.test(l)), view.name);
+    assert.match(follow(), /stays in its tab \(F follows/);
+    cc.onKey("F", quitNot, s);
+    assert.match(follow(), /moves to the tab you go to \(F/);
+    for (const line of cc.helpLines(50, s)) assert.ok(cc.width(line) <= 50, line);
+  }
+});
+
+test("under no-Rex the help says that following needs Rex", (t) => {
+  followPane(t, cc.noRex());
+  const s = issuePane({ view: cc.prView, cfg: cc.makeConfig({ follow: true }) });
+  assert.match(cc.helpLines(70, s).find((l) => /^ {2}Follow /.test(l)), /off: following needs Rex/);
 });
 
 test("a click selects an item and hands it to the view; a double-click opens it", () => {
@@ -2476,6 +2569,41 @@ test("with follow off the list stays in its tab, and a config change applies wit
       ["session.focus_block", "e"],
     ],
   );
+});
+
+test("turning following on moves the list into the tab you are in now; turning it off leaves it where it is", async () => {
+  const bridge = memoryBridge();
+  const cfg = { follow: false };
+  const port = portOf(bridge, { follow: () => cfg.follow });
+  // With following off, you go to w2 and the list stays in w1.
+  await bridge.switchTo("s1", "w2");
+  assert.deepEqual(bridge.changes, []);
+  cfg.follow = true;
+  await port.followChanged();
+  assert.deepEqual(
+    bridge.changes.map(([name, p]) => [name, p.anchor_block_id || p.block_id]),
+    [
+      ["session.move_block", "c"],
+      ["session.focus_block", "d"],
+    ],
+  );
+  // Off again, in w3: the list stays in w2.
+  bridge.sent.length = 0;
+  cfg.follow = false;
+  await bridge.switchTo("s1", "w3");
+  await port.followChanged();
+  assert.deepEqual(bridge.changes, []);
+  // In the tab of the list already, turning it on moves nothing.
+  const here = memoryBridge();
+  const on = portOf(here, { follow: () => true });
+  await on.followChanged();
+  assert.deepEqual(here.changes, []);
+  assert.equal(on.canFollow, true);
+});
+
+test("only a port with a bridge that runs can follow", () => {
+  assert.equal(portOf({ ...memoryBridge(), off: "nc cannot reach a socket" }).canFollow, false);
+  assert.equal(cc.noRex().canFollow, false);
 });
 
 test("a tab switch in the tab of the list, or in a session without the list, moves nothing", async () => {
