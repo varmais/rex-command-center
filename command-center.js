@@ -304,6 +304,9 @@ const COMMENTS_MARK = "💬";
 // The only mark of a merged PR: its checks, conflicts and reviews do not
 // matter any more.
 const MERGED_MARK = "🟣";
+// A message for an agent that works on the PR waits for the agent to be
+// idle: see agentNotifier.
+const PENDING_MARK = "📨";
 
 function prMarks(pr) {
   if (pr.state === "MERGED") return { review: "", ci: MERGED_MARK, comments: "" };
@@ -312,6 +315,12 @@ function prMarks(pr) {
     ci: hasConflicts(pr) ? CONFLICT_MARK : CI_MARKS[pr.ci] || "",
     comments: pr.comments > 0 ? COMMENTS_MARK : "",
   };
+}
+
+// The marks of a PR's row: prMarks, and the pending mark, which a merged PR
+// can have too.
+function rowMarks(pr, pending = () => false) {
+  return { ...prMarks(pr), pending: pending(pr.url) ? PENDING_MARK : "" };
 }
 
 // Conclusions and commit-status states that mean that a check did not pass.
@@ -1108,12 +1117,14 @@ function placeSelection(items, selectedUrl, selected) {
 
 // The same for all rows, so that the columns line up: the mark columns that
 // a PR uses (a column that no PR uses is left out), the width of the widest
-// #number, and of the widest author of a PR by someone else.
-function columns(prs, w) {
-  const marks = prs.map(prMarks);
+// #number, and of the widest author of a PR by someone else. `pending(url)`
+// says whether a message for the PR waits for an agent.
+function columns(prs, w, pending = () => false) {
+  const marks = prs.map((pr) => rowMarks(pr, pending));
   const authors = prs.filter((pr) => pr.byOther).map((pr) => width(`@${pr.author}`));
   return {
-    slots: ["review", "ci", "comments"].filter((k) => marks.some((m) => m[k])),
+    pending,
+    slots: ["review", "ci", "comments", "pending"].filter((k) => marks.some((m) => m[k])),
     numWidth: Math.max(0, ...prs.map((pr) => width(`#${pr.number}`))),
     age: w >= MIN_WIDTH_FOR_AGE,
     author: w >= MIN_WIDTH_FOR_AUTHOR && authors.length ? Math.min(AUTHOR_MAX, Math.max(...authors)) : 0,
@@ -1185,7 +1196,7 @@ function repoLine(line, w) {
 
 //   📝 ✅ 💬 #1290 feat(dashboard): add a weekly usage chart     1h
 function prLine(pr, cols, w, selected) {
-  const m = prMarks(pr);
+  const m = rowMarks(pr, cols.pending);
   const marks = cols.slots.map((k) => pad(m[k], 2)).join(" ");
   const lead = `  ${marks}${marks ? " " : ""}`;
   const num = pad(`#${pr.number}`, cols.numWidth);
@@ -1635,6 +1646,8 @@ function bridgeConnection({ start, onChange = () => {}, timers = globalThis }) {
 //   noteWidth()         remembers the width of the list in the store
 //   tell(pane, text)    types `text` into the terminal pane { session_id,
 //                       block_id } and presses Enter; → whether it did
+//   look(pane)          → that pane as the snapshot has it, looked at now;
+//                       null when it is gone, undefined when Rex cannot say
 //   snapshot()          → every session, tab and pane: { host_id, sessions:
 //                       [{ session_id, label, active_window_id, windows:
 //                       [{ window_id, label, number, focused_block_id,
@@ -1944,6 +1957,24 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     };
   }
 
+  // The terminal `pane` ({ session_id, block_id }) as the snapshot has it,
+  // looked at now, with `session_id`, `window_id` and `focused`; null when
+  // its session has no such pane. Throws when Rex cannot say.
+  async function look(pane) {
+    const view = await call("session.view", { session_id: pane.session_id });
+    for (const w of listOf(view?.windows)) {
+      for (const layer of listOf(w.layers)) {
+        const b = listOf(layer.blocks).find((x) => x.block_id === pane.block_id);
+        if (!b) continue;
+        const focused = w.focused_block_id === b.block_id;
+        const here = focused && w.window_id === view?.active_window_id;
+        const block = await blockOf(pane.session_id, b, layer.kind, rectsOf(layer.layout).get(b.block_id), here);
+        return block.terminal ? { ...block, session_id: pane.session_id, window_id: w.window_id, focused } : null;
+      }
+    }
+    return null;
+  }
+
   // Type `text` into the terminal `pane` ({ session_id, block_id }) and press
   // Enter: a paste, which Rex wraps in bracketed-paste markers when the
   // program asked for them, then the Enter key. → whether Rex took both.
@@ -1972,6 +2003,7 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
     showTab: safely(showTab, false),
     noteWidth: safely(noteWidth, undefined),
     tell: safely(tell, false),
+    look: safely(look, undefined),
     // When Rex cannot be asked, the list is as it is outside Rex.
     snapshot: safely(snapshot, { sessions: [] }),
     open: (beside, pane) => open(beside, pane).catch((err) => `cannot reach Rex: ${err.message}`),
@@ -2055,6 +2087,7 @@ function noRex({ tabRepos } = {}) {
     showTab: async () => false,
     noteWidth: async () => {},
     tell: async () => false,
+    look: async () => undefined,
     snapshot: async () => ({ sessions: [] }),
   };
 }
@@ -2369,7 +2402,13 @@ const MESSAGE_FROM = "[command-center]";
 // → a promise that ends when the messages went out.
 function tellAgents(s) {
   if (!s.cfg.notify_agents) return s.notifier?.reset();
-  s.notifier ??= agentNotifier({ panes: agentPanes, tell: (pane, text) => rex.tell(pane, text), say: (line) => flash(line, s) });
+  s.notifier ??= agentNotifier({
+    panes: agentPanes,
+    look: (pane) => rex.look(pane),
+    tell: (pane, text) => rex.tell(pane, text),
+    say: (line) => flash(line, s),
+    changed: () => draw(),
+  });
   return s.notifier.refresh([...s.prs, ...(s.unlisted || [])]);
 }
 
@@ -2382,25 +2421,45 @@ async function agentPanes() {
   return withCheckouts(panesOf({ ...snap, sessions: [mine] }).filter((p) => p.agent));
 }
 
+// A message waits this long for its agent to be idle, then it is dropped: a
+// message that arrives late says something stale, and an agent that reports
+// no status (Codex without a hook) is never idle.
+const PENDING_MS = 30 * 60000;
+
 // The notifier compares each refresh of your PRs (the `query` section) with
-// the one before it, and tells the agents what changed:
+// the one before it, and tells the agents what changed. A message for an
+// agent that is not idle, or whose pane you are in, waits for it: a pending
+// message.
 //
-//   refresh(prs)  takes the PRs of a refresh; → a promise that ends when
-//                 their messages went out. The first refresh, and the first
-//                 after reset(), only records where the PRs are.
-//   reset()       forgets the PRs: notify_agents turned off
+//   refresh(prs)   takes the PRs of a refresh; → a promise that ends when
+//                  their messages went out or wait. The first refresh, and
+//                  the first after reset(), only records where the PRs are.
+//                  It also tries the pending messages again.
+//   retry()        tries the pending messages again; → a promise that ends
+//                  when that is done
+//   pending(url)   → whether a message for the PR with `url` waits
+//   reset()        forgets the PRs and the pending messages: notify_agents
+//                  turned off
 //
-// `panes()` → the panes of the list's session with their checkouts, as
-// [{ pane, branches, repos }] (see withCheckouts). `tell(pane, text)` types
-// the line through the Rex port, → whether it did. `say(line)` puts a line
-// on the message line. The notifier asks Rex nothing itself.
-function agentNotifier({ panes, tell, say }) {
+// `panes()` → the agent panes of the list's session with their checkouts,
+// as [{ pane, branches, repos }] (see withCheckouts). `look(pane)` → that
+// pane { session_id, block_id } as the snapshot has it, looked at now, null
+// when it is gone, or undefined when Rex cannot say. `tell(pane, text)`
+// types the line through the Rex port, → whether it did. `say(line)` puts a
+// line on the message line, and `changed()` says that a PR's pending mark
+// may have changed. The notifier asks Rex nothing itself.
+function agentNotifier({ panes, look, tell, say, changed = () => {}, timers = globalThis }) {
   // What each PR was at its last refresh, by URL: { open, conflict }.
   // `conflict` is undefined while GitHub has not calculated it. null until
   // the first refresh. A PR that a refresh does not find keeps what it was.
   let seen = null;
-  // Messages go out one refresh at a time, in order.
+  // The pending messages, oldest first: { pane, pid, m, timer }. `pid` is
+  // the program in front of the pane when the message was queued: another
+  // one there means that the agent exited.
+  let queue = [];
+  // Rounds of sending go one at a time, in order.
   let sending = Promise.resolve();
+  const inTurn = (fn) => (sending = sending.then(fn).catch(() => {}));
 
   // What `pr` is now: a conflict counts only once GitHub has calculated it.
   // So a conflict is told again only after a refresh that knew it cleared.
@@ -2420,17 +2479,53 @@ function agentNotifier({ panes, tell, say }) {
     return null;
   }
 
-  // Type each message into the idle agents that work on its PR.
-  async function send(messages) {
+  const samePane = (a, b) => a.session_id === b.session_id && a.block_id === b.block_id;
+  const about = (m) => `${m.pr.repo}#${m.pr.number} ${m.what}`;
+
+  function drop(entry, why) {
+    if (!queue.includes(entry)) return;
+    queue = queue.filter((e) => e !== entry);
+    timers.clearTimeout(entry.timer);
+    say(`Dropped a message for ${about(entry.m)}: ${why}`);
+    changed();
+  }
+
+  // Queue each message for each agent pane that works on its PR.
+  async function enqueue(messages) {
     const looks = await panes();
-    const said = [];
     for (const m of messages) {
-      let told = 0;
-      for (const { pane } of looks.filter((l) => l.pane.agent && l.pane.idle && worksOn(l, m.pr))) {
-        if (await tell(pane, m.text)) told += 1;
+      for (const { pane } of looks.filter((l) => l.pane.agent && worksOn(l, m.pr))) {
+        const to = { session_id: pane.session_id, block_id: pane.block_id };
+        const entry = { pane: to, pid: pane.pid, m };
+        entry.timer = timers.setTimeout(() => drop(entry, `its agent was not idle for ${PENDING_MS / 60000} minutes`), PENDING_MS);
+        queue.push(entry);
       }
-      if (told) said.push(`Told ${told} agent${told === 1 ? "" : "s"}: ${m.pr.repo}#${m.pr.number} ${m.what}`);
     }
+    changed();
+  }
+
+  // Try the pending messages of each pane (or only of `only`): a pane that
+  // is gone, or whose agent exited, loses them; an idle agent, looked at
+  // right now, gets the oldest one. It gets the next one when it is idle
+  // again: after an Enter it works.
+  async function deliver(only) {
+    const told = new Map();
+    const heads = [];
+    for (const e of queue) if (!heads.some((h) => samePane(h.pane, e.pane)) && (!only || samePane(only, e.pane))) heads.push(e);
+    for (const entry of heads) {
+      const now = await look(entry.pane);
+      if (now === undefined || !queue.includes(entry)) continue;
+      const mine = queue.filter((e) => samePane(e.pane, entry.pane));
+      if (now === null) mine.forEach((e) => drop(e, "its pane closed"));
+      else if (!now.agent || now.pid !== entry.pid) mine.forEach((e) => drop(e, "its agent exited"));
+      else if (now.idle) {
+        queue = queue.filter((e) => e !== entry);
+        timers.clearTimeout(entry.timer);
+        changed();
+        if (await tell(entry.pane, entry.m.text)) told.set(about(entry.m), (told.get(about(entry.m)) || 0) + 1);
+      }
+    }
+    const said = [...told].map(([what, n]) => `Told ${n} agent${n === 1 ? "" : "s"}: ${what}`);
     if (said.length) say(said.join(". "));
   }
 
@@ -2447,11 +2542,18 @@ function agentNotifier({ panes, tell, say }) {
         if (m) messages.push(m);
         seen.set(pr.url, is);
       }
-      if (messages.length) sending = sending.then(() => send(messages)).catch(() => {});
-      return sending;
+      if (messages.length) inTurn(() => enqueue(messages));
+      return queue.length || messages.length ? inTurn(() => deliver()) : sending;
     },
+    retry() {
+      return queue.length ? inTurn(() => deliver()) : sending;
+    },
+    pending: (url) => queue.some((e) => e.m.pr.url === url),
     reset() {
       seen = null;
+      for (const e of queue) timers.clearTimeout(e.timer);
+      if (queue.length) changed();
+      queue = [];
     },
   };
 }
@@ -2641,7 +2743,7 @@ const prView = {
     return { items: v.ordered, lines: v.lines, selected: v.selected, selectedUrl: v.selectedUrl, nextExpiryAt: v.nextExpiryAt };
   },
   hint: (s) => `h help  ↑↓ move  ⏎ open  m merge  M admin  a approve  f ${s.scope === "repo" ? "all" : "this repo"}  i issues  r refresh  q quit`,
-  rows: (lines, s, w) => bodyLines(lines, columns(s.items, w), w, s.selected),
+  rows: (lines, s, w) => bodyLines(lines, columns(s.items, w, (url) => !!s.notifier?.pending(url)), w, s.selected),
   empty(s, w) {
     const { loaded, error } = loadOf(s, prView);
     if (!loaded && !error) return [`  ${dim("Loading pull requests…")}`];
@@ -3213,6 +3315,7 @@ function helpMarks(s) {
     [CONFLICT_MARK, "Merge conflicts (in place of the checks)"],
     [COMMENTS_MARK, "Review threads that nobody resolved"],
     [MERGED_MARK, `Merged in the last ${s.cfg.merged_minutes} minutes`],
+    ...(s.cfg.notify_agents ? [[PENDING_MARK, "A message waits for an agent on the PR to be idle"]] : []),
     ["dim", "A draft PR"],
   ];
 }
@@ -3387,6 +3490,8 @@ async function syncTabRepos(windowId, s = ui) {
 // list lays out without the issues of the last tab; and a lookup that runs
 // is of the last tab: it no longer acts.
 function onTab(windowId, s = ui) {
+  // You may have left the pane of an agent that a message waits for.
+  s.notifier?.retry();
   s.tabMoved = true;
   repoSync += 1;
   relayout(s);
