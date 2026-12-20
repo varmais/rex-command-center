@@ -1963,9 +1963,13 @@ function rexPort({ bridge, ownPane, store, follow = () => true, onTab = () => {}
 
   // The terminal `pane` ({ session_id, block_id }) as the snapshot has it,
   // looked at now, with `session_id`, `window_id` and `focused`; null when
-  // its session has no such pane. Throws when Rex cannot say.
+  // it or its session is gone. Throws when Rex cannot say.
   async function look(pane) {
-    const view = await call("session.view", { session_id: pane.session_id });
+    const view = await call("session.view", { session_id: pane.session_id }).catch(async (err) => {
+      const sessions = listOf((await call("session.list", {}))?.sessions);
+      if (sessions.some((s) => s.session_id === pane.session_id)) throw err;
+      return null;
+    });
     for (const w of listOf(view?.windows)) {
       for (const layer of listOf(w.layers)) {
         const b = listOf(layer.blocks).find((x) => x.block_id === pane.block_id);
@@ -2495,12 +2499,17 @@ function agentNotifier({ panes, look, tell, say, changed = () => {}, timers = gl
   const samePane = (a, b) => a.session_id === b.session_id && a.block_id === b.block_id;
   const about = (m) => `${m.pr.repo}#${m.pr.number} ${m.what}`;
 
-  function drop(entry, why) {
-    if (!queue.includes(entry)) return;
+  // Take `entry` off the queue: its PR's row may lose the pending mark.
+  function unqueue(entry) {
     queue = queue.filter((e) => e !== entry);
     timers.clearTimeout(entry.timer);
-    say(`Dropped a message for ${about(entry.m)}: ${why}`);
     changed();
+  }
+
+  function drop(entry, why) {
+    if (!queue.includes(entry)) return;
+    unqueue(entry);
+    say(`Dropped a message for ${about(entry.m)}: ${why}`);
   }
 
   // Queue each message for each agent pane that works on its PR.
@@ -2523,18 +2532,17 @@ function agentNotifier({ panes, look, tell, say, changed = () => {}, timers = gl
   // again: after an Enter it works.
   async function deliver(only) {
     const told = new Map();
+    // The oldest message of each pane.
     const heads = [];
     for (const e of queue) if (!heads.some((h) => samePane(h.pane, e.pane)) && (!only || samePane(only, e.pane))) heads.push(e);
     for (const entry of heads) {
-      const now = await look(entry.pane);
-      if (now === undefined || !queue.includes(entry)) continue;
-      const mine = queue.filter((e) => samePane(e.pane, entry.pane));
-      if (now === null) mine.forEach((e) => drop(e, "its pane closed"));
-      else if (!now.agent || now.pid !== entry.pid) mine.forEach((e) => drop(e, "its agent exited"));
-      else if (now.idle) {
-        queue = queue.filter((e) => e !== entry);
-        timers.clearTimeout(entry.timer);
-        changed();
+      const fresh = await look(entry.pane);
+      if (fresh === undefined || !queue.includes(entry)) continue;
+      const ofPane = queue.filter((e) => samePane(e.pane, entry.pane));
+      if (fresh === null) ofPane.forEach((e) => drop(e, "its pane closed"));
+      else if (!fresh.agent || fresh.pid !== entry.pid) ofPane.forEach((e) => drop(e, "its agent exited"));
+      else if (fresh.idle) {
+        unqueue(entry);
         if (await tell(entry.pane, entry.m.text)) told.set(about(entry.m), (told.get(about(entry.m)) || 0) + 1);
       }
     }

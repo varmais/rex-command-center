@@ -3193,7 +3193,7 @@ test("the snapshot says which agents are idle; the pane you are in, the focused 
   assert.deepEqual(idle, { a: false, x: true, b: true, c: false });
 });
 
-test("a look at one pane gives it as the snapshot does, now: not idle when you are in it, null when it is gone, undefined when Rex cannot say", async () => {
+test("a look at one pane gives it as the snapshot does, now: not idle when you are in it, null when it or its session is gone, undefined when Rex cannot say", async () => {
   const sessions = {
     s1: { active_window_id: "w1", windows: [tabOf("w1", [["a", 0, 0, 0.5, 1], ["x", 0.5, 0, 0.5, 1]], { focused_block_id: "a" })] },
   };
@@ -3206,7 +3206,9 @@ test("a look at one pane gives it as the snapshot does, now: not idle when you a
   sessions.s1.active_window_id = "w9";
   assert.equal((await port.look({ session_id: "s1", block_id: "a" })).idle, true, "focused in a tab you are not in");
   assert.equal(await port.look({ session_id: "s1", block_id: "gone" }), null);
-  assert.equal(await port.look({ session_id: "s9", block_id: "a" }), undefined, "no such session: Rex fails the view");
+  assert.equal(await port.look({ session_id: "s9", block_id: "a" }), null, "its session closed");
+  const failing = portOf(memoryBridge({ sessions, panes: { x: claudePane(2) }, fails: (name) => name === "session.view" }));
+  assert.equal(await failing.look({ session_id: "s1", block_id: "x" }), undefined, "Rex fails the view of a session it has");
   assert.equal(await cc.noRex().look({ session_id: "s1", block_id: "a" }), undefined);
 });
 
