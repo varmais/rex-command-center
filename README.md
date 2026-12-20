@@ -220,7 +220,7 @@ These rules decide which panes are told:
   report is from the program that runs in the pane now. An agent that works,
   waits on a question or a permission, or reports an error is not told: an
   Enter would answer its question. Claude Code and Antigravity report their
-  state. An agent that reports nothing is not told.
+  state. Codex reports nothing by itself, so it is never idle.
 - **Not the pane you are in.** The focused pane of the tab you are in is not
   told, so a prompt you are writing is not sent.
 - **Once.** Each merge is told once. A conflict is told once, and again only
@@ -229,8 +229,24 @@ These rules decide which panes are told:
   are, so a restart repeats nothing, and a conflict that a PR already had is
   not told.
 
-An agent pane that is not idle, or that you are in, when the event is found
-is not told about it.
+A message for an agent that is not idle, or whose pane you are in, waits:
+the PR's row has the 📨 mark while it does. The list tries again at each
+refresh, when you go to another tab, and as soon as Rex says that the
+agent's status or program changed. It looks at the agent again right before
+it types, so a message never goes into an agent that just started to wait on
+a question. An agent gets one message at a time: after the Enter it works,
+and the next message waits until it is idle again.
+
+A waiting message is dropped, with a line on the message line, when:
+
+- its pane closes,
+- its agent exits: another program is in front of the pane, or the program
+  there is no agent,
+- 30 minutes pass after the event. A message that arrives later says
+  something stale, and an agent that reports no status would wait forever.
+
+Waiting messages are kept only while the list runs. Turning `notify_agents`
+off drops them.
 
 Merges are told also with `merged_minutes = 0`. Then the list still searches
 for the PRs that merged in the last two refreshes (`2 × refresh_seconds`), to
@@ -461,6 +477,7 @@ column that no PR uses.
 | 🔀 | The PR has merge conflicts. This mark replaces the CI mark. |
 | 💬 | The PR has review threads that nobody resolved. |
 | 🟣 | The PR merged in the last five minutes, or in the time that `merged_minutes` sets. |
+| 📨 | A message for an agent that works on the PR waits for the agent to be idle. See [Agent messages](#agent-messages). |
 
 Draft PRs are dim. Set `show_drafts = false` to remove them. The column on the
 right shows when each PR changed last.

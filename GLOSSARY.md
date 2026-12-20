@@ -63,3 +63,7 @@ _Avoid_: agent tab, agent session
 **Agent message**:
 The one line, a fact about a PR and its URL, that the list types into an idle agent pane that works on the PR, followed by Enter, when `notify_agents` is on.
 _Avoid_: notification (that is the human's), prompt, nudge
+
+**Pending message**:
+An agent message that waits, for at most 30 minutes, for its agent to be idle and for you to leave its pane. Its PR's row has the 📨 mark. It is dropped when its pane closes, its agent exits or the 30 minutes pass.
+_Avoid_: queued notification, held prompt
